@@ -4,6 +4,12 @@ import App from './App';
 import './styles.css';
 import { t } from './i18n';
 
+// Project rule: Ctrl+A never selects page text; it still selects inside editable fields.
+document.addEventListener('keydown', event => {
+  if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === 'a' &&
+    !(event.target instanceof Element && event.target.closest('input,textarea,[contenteditable="true"]'))) event.preventDefault();
+});
+
 // Same Y / N / Enter dialog shortcuts as MyBI.
 document.addEventListener('keydown', event => {
   if (event.defaultPrevented || event.isComposing || event.repeat || event.ctrlKey || event.metaKey || event.altKey) return;

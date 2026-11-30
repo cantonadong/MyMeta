@@ -48,7 +48,7 @@ const graphEdges = [[1, 0], [2, 0], [0, 3], [3, 4]].map(([a, b]) => ({ from: gra
 const relations = [{ id: 1, left_key: objects[0].key, right_key: objects[2].key, key_pairs: [[objects[0].key + '.country', objects[2].key + '.country']], kind: 'n:n', note: '按国家对照收入与下载', diff_note: 'proddb 为 ISO2，nkreportr 为 Steam 国家名', status: 'confirmed', left_name: objects[0].name, right_name: objects[2].name, cross_db: 1 }];
 const metrics = [{ id: 1, name_cn: 'D1 留存率', name_en: 'D1 retention', definition: '某日新增用户中，第 1 天（次日）再次活跃的比例', formula: 'D1 活跃新增用户数 / 当日新增用户数', numerator: '第 1 天仍活跃的当日新增用户数', denominator: '当日新增用户数', object_key: objects[1].key, column_name: 'unlock_users', used_by: ['mybi:dataset:1'], builtin: 1 }];
 const steps = [['安装', 'btd6mobile_installs'], ['首次启动', 'btd6mobile_sessions'], ['关卡', 'btd6mobile_starttrack'], ['付费', objects[0].name]].map(([name, table], i) => ({ id: i + 1, product: 'BTD6', flow: '新手流程', step_no: i + 1, name, object_key: 'proddb.public.' + table, columns: 'userid, created_at', note: '' }));
-const settings = { scopes: [{ profile: 'ProdDB', schema: 'public' }, { profile: 'NKReportR', schema: 'public' }] as { profile: string; schema: string; display_name?: string }[], sync_interval_minutes: 60, rename_threshold: 0.8, freshness_time: '03:00', mybi_path: 'C:\\Program\\MyBI\\data-workbench.db',
+const settings = { scopes: [{ profile: 'ProdDB', schema: 'public' }, { profile: 'NKReportR', schema: 'public' }] as { profile: string; schema: string; display_name?: string }[], sync_interval_minutes: 1440, rename_threshold: 0.8, freshness_time: '03:00', mybi_path: 'C:\\Program\\MyBI\\data-workbench.db',
   naming: { products: { btd6mobile: 'BTD6', blitzmobile: 'Blitz', zamobile: 'ZAR' }, maintainers: { cd: 'Carl Dong' }, layer_synonyms: { detail: 'dtl', topic: 'tpc' }, grains: ['daily', 'weekly', 'monthly', 'latest'], grain_synonyms: { d: 'daily' } },
   script_folders: [{ path: 'C:\\etl\\sql', database: 'proddb', schema: 'public' }],
   cleanup: { enabled: true, pattern: '^[a-z0-9]+_cd_tmp_[a-z0-9_]+_(\\d{8})(_mv)?$', days: 1, time: '02:00', confirmed: null, effective: false } };
@@ -62,9 +62,14 @@ export async function mockApi(path: string, init: RequestInit | undefined, mode:
   const catalog = route === '/api/objects' || route === '/api/columns';
   const body: string[] | { order?: string[]; hidden?: string[]; bottom?: string[] } = catalog && init?.method === 'POST' ? JSON.parse(String(init.body)) : {};
   const hidden = new Set(Array.isArray(body) ? [] : body.hidden ?? []);
-  const search = [...JSON.parse(params.get('terms') || '[]') as string[], params.get('q') || '']
-    .flatMap(term => term.toLowerCase().split(/\s+/)).filter(Boolean);
-  const matches = (row: { name: string }) => search.every(term => row.name.toLowerCase().includes(term));
+  const words = (terms: string[]) => terms.flatMap(term => term.toLowerCase().split(/\s+/)).filter(Boolean);
+  const termWords = words(JSON.parse(params.get('terms') || '[]') as string[]);
+  const queryWords = words([params.get('q') || '']);
+  const has = (name: string, list: string[]) => list.every(term => name.toLowerCase().includes(term));
+  // Objects match the keyword by name or by one of their fields; column rows match by field name.
+  const matchedColumns = (key: string) => columns.filter(c => c.object_key === key && !c.is_deleted && has(c.name, queryWords)).map(c => c.name);
+  const matches = (row: { key: string; name: string }) => has(row.name, termWords) &&
+    (has(row.name, queryWords) || (route === '/api/objects' && matchedColumns(row.key).length > 0));
   const catalogPage = <T extends { scope: string; kind: string; key: string; name: string; comment: string | null; object_key?: string }>(rows: T[]) => {
     const filtered = empty ? [] : rows.filter(row =>
       (!params.get('scope') || row.scope === params.get('scope')) &&
@@ -139,14 +144,21 @@ export async function mockApi(path: string, init: RequestInit | undefined, mode:
         const ranks = new Map(bottom.map((key, index) => [key, index]));
         rows.sort((a, b) => (ranks.get(a.key) ?? -1) - (ranks.get(b.key) ?? -1));
       }
-      return catalogPage(rows.map(o => ({ ...o, ...objectBiz.get(o.key) })));
+      const fieldWords = words(JSON.parse(params.get('fields') || '[]') as string[]);
+      const presetFields = (key: string) => columns.filter(c => c.object_key === key && !c.is_deleted && has(c.name, fieldWords)).map(c => c.name);
+      const fields = (o: typeof rows[number]) => has(o.name, queryWords)
+        ? fieldWords.length ? presetFields(o.key).join(', ') : null
+        : matchedColumns(o.key).filter(name => has(name, fieldWords)).join(', ');
+      if (queryWords.length) rows.sort((a, b) => Number(has(b.name, queryWords)) - Number(has(a.name, queryWords)));
+      return catalogPage(rows.filter(o => !fieldWords.length || presetFields(o.key).length)
+        .map(o => ({ ...o, ...objectBiz.get(o.key), fields: fields(o) })));
     }
     case '/api/columns': return catalogPage(columns.filter(c => params.get('deleted') === 'true' || !c.is_deleted).map(c => ({ ...c, ...columnBiz.get(c.key) })));
     case '/api/object': {
       const object = objects.find(o => o.key === params.get('key')) || objects[0];
       return { object: { ...object, naming, first_seen: '2026-11-22T20:44:44Z', definition: object.kind === 'mv' ? 'CREATE MATERIALIZED VIEW btd6mobile_cd_topic_paragon_unlock_daily_mv\nAUTO REFRESH NO AS\nSELECT event_date, paragon, COUNT(*) AS unlocks\nFROM btd6mobile_cd_dtl_paragon_unlock\nGROUP BY 1, 2;' : null },
         biz: empty ? null : objectBiz.get(object.key), columns: empty ? [] : columns
-          .filter(c => c.object_key === object.key && (!search.length || !c.is_deleted && matches(c)))
+          .filter(c => c.object_key === object.key && (!termWords.length && !queryWords.length || !c.is_deleted && has(c.name, [...termWords, ...queryWords])))
           .sort((a, b) => a.ordinal - b.ordinal).map(c => ({ ...c, ...columnBiz.get(c.key), rule_count: catalogRules.filter(r => r.target_key === c.key).length })),
         rules: empty ? [] : catalogRules.filter(r => r.target_key === object.key || r.target_key.startsWith(object.key + '.')),
         freshness: { date_column: 'event_date', max_date: '2026-11-20', expected: '2026-11-22', delayed: 1, checked_at: now }, date_column: 'event_date',

@@ -13,6 +13,42 @@ pub struct Scope {
     pub display_name: Option<String>,
 }
 
+/// Optional catalog filter for a manual sync: only matching objects are updated, added or marked deleted.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub struct Filter { pub kind: String, pub terms: Vec<String>, pub fields: Vec<String>, pub hidden: Vec<String> }
+
+impl Filter {
+    fn keeps(&self, key: &str, name: &str, kind: &str, columns: &[String]) -> bool {
+        let has = |text: &str, words: &[String]| {
+            let text = text.to_lowercase();
+            words.iter().flat_map(|word| word.split_whitespace()).all(|word| text.contains(&word.to_lowercase()))
+        };
+        (self.kind.is_empty() || self.kind == kind) && has(name, &self.terms)
+            && (self.fields.is_empty() || columns.iter().any(|column| has(column, &self.fields)))
+            && !self.hidden.iter().any(|hidden| hidden == key)
+    }
+
+    /// Keeps matching catalog objects and returns the keys of matching objects, new or already known.
+    fn select(&self, tx: &Transaction, scope: &str, catalog: &mut catalog::Catalog) -> rusqlite::Result<HashSet<String>> {
+        let mut columns: HashMap<String, Vec<String>> = HashMap::new();
+        for c in &catalog.columns { columns.entry(format!("{scope}.{}", c.table)).or_default().push(c.name.clone()); }
+        let mut keys: HashSet<String> = catalog.objects.iter().map(|o| (format!("{scope}.{}", o.name), o)).filter(|(key, o)| {
+            self.keeps(key, &o.name, o.kind, columns.get(key).map_or(&[][..], Vec::as_slice))
+        }).map(|(key, _)| key).collect();
+        let mut stmt = tx.prepare("SELECT o.key, o.name, o.kind, (SELECT json_group_array(c.name) FROM column_tech c WHERE c.object_key = o.key AND c.is_deleted = 0) FROM object_tech o WHERE o.scope = ?")?;
+        let rows = stmt.query_map([scope], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)))?;
+        for row in rows {
+            let (key, name, kind, names) = row?;
+            let names: Vec<String> = serde_json::from_str(&names).unwrap_or_default();
+            if self.keeps(&key, &name, &kind, &names) { keys.insert(key); }
+        }
+        catalog.objects.retain(|o| keys.contains(&format!("{scope}.{}", o.name)));
+        catalog.columns.retain(|c| keys.contains(&format!("{scope}.{}", c.table)));
+        Ok(keys)
+    }
+}
+
 /// Configured scopes; defaults to MyQuery's browser scopes until the user saves their own.
 pub fn scopes(db: &Connection) -> Vec<Scope> {
     if let Some(saved) = store::setting(db, "scopes").and_then(|v| serde_json::from_value(v).ok()) { return saved; }
@@ -20,7 +56,7 @@ pub fn scopes(db: &Connection) -> Vec<Scope> {
 }
 
 pub fn interval_minutes(db: &Connection) -> u64 {
-    store::setting(db, "sync_interval_minutes").and_then(|v| v.as_u64()).filter(|&m| m > 0).unwrap_or(60)
+    store::setting(db, "sync_interval_minutes").and_then(|v| v.as_u64()).filter(|&m| m > 0).unwrap_or(1440)
 }
 
 /// Finds the configured scope for a "database.schema" label and its MyQuery connection profile.
@@ -41,7 +77,7 @@ pub async fn connect_key(state: &AppState, key: &str) -> Result<(myquery_core::d
 }
 
 /// Syncs all scopes (or one). Runs one at a time; a second request waits for the first.
-pub async fn run(state: &AppState, only: Option<Scope>, trigger: &str) -> Vec<i64> {
+pub async fn run(state: &AppState, only: Option<Scope>, filter: Option<&Filter>, trigger: &str) -> Vec<i64> {
     let _guard = state.sync_lock.lock().await;
     let targets: Vec<Scope> = { let db = state.db.lock().unwrap(); scopes(&db) }.into_iter()
         .filter(|s| only.as_ref().is_none_or(|o| o.profile == s.profile && o.schema == s.schema)).collect();
@@ -61,7 +97,7 @@ pub async fn run(state: &AppState, only: Option<Scope>, trigger: &str) -> Vec<i6
             catalog::read(&session.client, &scope.schema, profile.redshift).await
         }.await;
         let mut db = state.db.lock().unwrap();
-        let outcome = result.and_then(|catalog| apply(&mut db, id, &label, catalog));
+        let outcome = result.and_then(|catalog| apply(&mut db, id, &label, catalog, filter));
         let (status, error, summary) = match outcome {
             Ok(summary) => ("ok", None, Some(summary.to_string())),
             Err(error) => ("error", Some(error), None),
@@ -99,14 +135,15 @@ impl Diff<'_> {
     }
 }
 
-fn apply(db: &mut Connection, run: i64, scope: &str, catalog: catalog::Catalog) -> Result<Value, String> {
+fn apply(db: &mut Connection, run: i64, scope: &str, mut catalog: catalog::Catalog, filter: Option<&Filter>) -> Result<Value, String> {
     let tx = db.transaction().map_err(|e| e.to_string())?;
-    let summary = diff(&tx, run, scope, &catalog).map_err(|e| e.to_string())?;
+    let only = filter.map(|filter| filter.select(&tx, scope, &mut catalog)).transpose().map_err(|e| e.to_string())?;
+    let summary = diff(&tx, run, scope, &catalog, only.as_ref()).map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())?;
     Ok(summary)
 }
 
-fn diff(tx: &Transaction, run: i64, scope: &str, catalog: &catalog::Catalog) -> rusqlite::Result<Value> {
+fn diff(tx: &Transaction, run: i64, scope: &str, catalog: &catalog::Catalog, only: Option<&HashSet<String>>) -> rusqlite::Result<Value> {
     // First successful sync of a scope is the baseline: no to-dos or change history.
     let baseline = !tx.query_row("SELECT EXISTS(SELECT 1 FROM sync_run WHERE scope = ? AND status = 'ok')", [scope], |r| r.get::<_, bool>(0))?;
     tx.execute("UPDATE sync_run SET baseline = ?1 WHERE id = ?2", params![baseline, run])?;
@@ -125,6 +162,11 @@ fn diff(tx: &Transaction, run: i64, scope: &str, catalog: &catalog::Catalog) -> 
         let mut stmt = tx.prepare("SELECT c.key, c.object_key, c.data_type, c.nullable, c.comment, c.is_deleted FROM column_tech c JOIN object_tech o ON o.key = c.object_key WHERE o.scope = ?")?;
         let rows = stmt.query_map([scope], |r| Ok((r.get::<_, String>(0)?, (r.get(1)?, (r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))))?;
         for row in rows { let (k, v) = row?; old_columns.insert(k, v); }
+    }
+    // A filtered sync leaves objects outside the filter untouched.
+    if let Some(keys) = only {
+        old_objects.retain(|key, _| keys.contains(key));
+        old_columns.retain(|_, (object_key, _)| keys.contains(object_key));
     }
 
     let (mut added_objects, mut deleted_objects, mut added_columns, mut deleted_columns) = (0, 0, 0, 0);
@@ -246,7 +288,7 @@ mod tests {
     fn sync(db: &mut Connection, c: Catalog) -> Value {
         db.execute(&format!("INSERT INTO sync_run(scope, trigger, started_at, status) VALUES ('db.public', 'test', {NOW}, 'running')"), []).unwrap();
         let id = db.last_insert_rowid();
-        let summary = apply(db, id, "db.public", c).unwrap();
+        let summary = apply(db, id, "db.public", c, None).unwrap();
         db.execute("UPDATE sync_run SET status = 'ok' WHERE id = ?", [id]).unwrap();
         summary
     }
@@ -274,5 +316,17 @@ mod tests {
         let third = sync(&mut db, catalog(&[("a", "id"), ("a", "y"), ("c", "id")]));
         assert_eq!(third["changes"], 0);
         assert_eq!(todos(&db), 5);
+
+        // A filtered sync only touches matching objects: a is gone but outside the filter, d is new and matches.
+        db.execute(&format!("INSERT INTO sync_run(scope, trigger, started_at, status) VALUES ('db.public', 'test', {NOW}, 'running')"), []).unwrap();
+        let id = db.last_insert_rowid();
+        let filter = Filter { terms: vec!["c d".into()], ..Default::default() };
+        let filtered = apply(&mut db, id, "db.public", catalog(&[("c", "id"), ("cd", "id")]), Some(&Filter { terms: vec!["c".into()], ..Default::default() })).unwrap();
+        assert_eq!((filtered["added_objects"].as_i64(), filtered["deleted_objects"].as_i64()), (Some(1), Some(0)));
+        let a_deleted: i64 = db.query_row("SELECT is_deleted FROM object_tech WHERE key = 'db.public.a'", [], |r| r.get(0)).unwrap();
+        assert_eq!(a_deleted, 0);
+        assert!(filter.keeps("db.public.cd", "cd", "table", &[]) && !filter.keeps("db.public.c", "c", "table", &[]));
+        assert!(!Filter { hidden: vec!["db.public.c".into()], ..Default::default() }.keeps("db.public.c", "c", "table", &[]));
+        assert!(Filter { fields: vec!["i".into()], ..Default::default() }.keeps("db.public.c", "c", "table", &["id".into()]));
     }
 }

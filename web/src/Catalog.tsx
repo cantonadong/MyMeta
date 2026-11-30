@@ -33,7 +33,7 @@ export function TableState({ columns, loading, error, empty }: { columns: number
 
 export const openObject = (key: string, tab = '') => go('object?key=' + encodeURIComponent(key) + (tab ? '&tab=' + tab : ''));
 
-type ObjectRow = { key: string; name: string; kind: string; comment: string | null; cn_name: string | null; description: string | null; props: Record<string, unknown>; is_deleted: number };
+type ObjectRow = { key: string; name: string; kind: string; comment: string | null; cn_name: string | null; description: string | null; props: Record<string, unknown>; is_deleted: number; fields?: string | null };
 type ColumnRow = { key: string; name: string; data_type: string; props?: Parameters<typeof columnType>[1]; comment: string | null; meaning: string | null; sample: string | null; notes: string | null; is_deleted: number; is_sensitive?: number | null; object_key: string; object_name: string };
 
 function loadCatalogPage(path: string, page: number, order: string[], hidden: string[], bottom: string[]) {
@@ -41,14 +41,13 @@ function loadCatalogPage(path: string, page: number, order: string[], hidden: st
   const tail = new Set(bottom);
   const ranked = order.filter(key => !tail.has(key));
   return ranked.length || hidden.length || bottom.length
-    ? post<Page<ObjectRow | ColumnRow>>(endpoint, { order: ranked, hidden, bottom })
-    : api<Page<ObjectRow | ColumnRow>>(endpoint, { cache: 'no-store' });
+    ? post<Page<ObjectRow>>(endpoint, { order: ranked, hidden, bottom })
+    : api<Page<ObjectRow>>(endpoint, { cache: 'no-store' });
 }
 
 // Filters survive navigating to an object and back.
 let saved = defaultFilters;
 let savedPreset: string | undefined;
-let savedSearchTab: CatalogFilters['tab'] | undefined;
 
 export function CatalogPage() {
   const [filters, setFilters] = useState(saved);
@@ -57,7 +56,6 @@ export function CatalogPage() {
   const [name, setName] = useState<string>();
   const [selectedPreset, setSelectedPreset] = useState(() => savedPreset ?? quick.presets[0]?.name ?? '');
   const [presetDraft, setPresetDraft] = useState<(QuickFilters['presets'][number] & { originalName: string; filterText: string })[]>();
-  const [searchTab, setSearchTab] = useState(savedSearchTab);
   const [sampleProgress, setSampleProgress] = useState<string>();
   const [sampleVersion, setSampleVersion] = useState(0);
   const [sampleVersions, setSampleVersions] = useState<Record<string, number>>({});
@@ -68,12 +66,12 @@ export function CatalogPage() {
   const selectPreset = (value: string) => { savedPreset = value; setSelectedPreset(value); };
   const update = (change: Partial<CatalogFilters>) => setFilters(current => (saved = { ...current, ...change }));
   const preset = quick.presets.find(item => item.name === selectedPreset);
-  const current = { ...(preset?.filters ?? filters), tab: searchTab ?? preset?.filters.tab ?? filters.tab, q: filters.q };
+  const current = { ...(preset?.filters ?? filters), q: filters.q };
   const changeFilter = (change: Partial<CatalogFilters>) => {
     selectPreset('');
     update({ ...current, ...change });
   };
-  const status = useApi<{ scopes: { label: string; display_name?: string | null }[] }>('/api/sync/status', version);
+  const status = useApi<{ scopes: { label: string; profile: string; schema: string; display_name?: string | null }[] }>('/api/sync/status', version);
   const scopes = new Map((status.data?.scopes ?? []).filter(scope => scope.label).map(scope => [scope.label, scope.display_name || scope.label]));
   const scope = scopes.has(current.scope) ? current.scope : scopes.keys().next().value ?? '';
   const saveQuick = (next: QuickFilters) => {
@@ -83,7 +81,11 @@ export function CatalogPage() {
   const refresh = async () => {
     setSyncing(true);
     try {
-      const runs = await post<{ status: string }[]>('/api/sync');
+      const target = status.data?.scopes.find(item => item.label === scope);
+      if (!target) return;
+      const runs = await post<{ status: string }[]>('/api/sync', { profile: target.profile, schema: target.schema, filter: {
+        terms: fieldPreset ? [] : preset?.terms ?? [], fields: fieldPreset ? preset.terms : [], hidden: showHidden ? [] : quick.hidden,
+      } });
       const failed = runs.filter(run => run.status !== 'ok').length;
       toast(failed ? t('同步完成，{0} 个范围失败', failed) : t('同步完成'));
     } catch (error) { toast((error as Error).message); }
@@ -120,31 +122,36 @@ export function CatalogPage() {
     const timer = setTimeout(() => setFilters(previous => previous.q === q ? previous : (saved = { ...previous, q })), 250);
     return () => clearTimeout(timer);
   }, [q]);
+  // Field search keeps the object list: the keyword and field presets match field names, object presets keep matching object names.
+  const fieldPreset = preset?.filters.tab === 'columns';
   const search = new URLSearchParams();
   if (filters.q.trim()) search.set('q', filters.q.trim());
-  if (preset?.terms.length) search.set('terms', JSON.stringify(preset.terms));
+  if (preset?.terms.length && !fieldPreset) search.set('terms', JSON.stringify(preset.terms));
+  if (preset?.terms.length && fieldPreset) search.set('fields', JSON.stringify(preset.terms));
+  // 更新表 and 读取示例 follow the scope, quick filter and hidden items, but not the object kind or the search box.
+  const batchQuery = new URLSearchParams(preset?.terms.length ? { [fieldPreset ? 'fields' : 'terms']: JSON.stringify(preset.terms) } : {});
+  batchQuery.set('scope', scope);
   const query = new URLSearchParams(search);
-  for (const [key, value] of Object.entries({ scope, kind: current.kind, layer: current.layer })) query.set(key, value);
-  const objects = current.tab === 'objects';
+  for (const [key, value] of Object.entries({ scope, kind: current.kind })) query.set(key, value);
   const pending = q.trim() !== filters.q.trim();
-  const path = `/api/${current.tab}?${query}`;
+  const path = `/api/objects?${query}`;
   const highlight = searchPattern(filters.q);
   const readSamples = () => confirmBeforeLeaving(async () => {
-    setSampleProgress(t('读取中…'));
+    setSampleProgress(t('读取示例…'));
     let failed = 0;
     let updated = 0;
     let skipped = 0;
     let refreshed = false;
     try {
-      const keys = await matchingObjects(page =>
-        loadCatalogPage(path, page, objects ? quick.order : [], showHidden ? [] : quick.hidden, objects ? quick.bottom : []));
+      const keys = await matchingObjects(page => loadCatalogPage(`/api/objects?${batchQuery}`, page, [], showHidden ? [] : quick.hidden, []));
       let index = 0;
       // ponytail: one connection per object through the existing endpoint. Move to a server-side job if large batches need connection reuse or background execution.
       for (const key of keys) {
         setSampleProgress(t('读取示例 {0}/{1}', ++index, keys.size));
         try {
           const result = await post<{ updated: number; skipped?: boolean }>('/api/table-samples', { key, skip_recent: true });
-          if (result.skipped) skipped++;
+          // Tables read within 30 days are skipped and keep their rows as they are.
+          if (result.skipped) { skipped++; continue; }
           refreshed = true;
           setSampleVersions(previous => ({ ...previous, [key]: (previous[key] ?? 0) + 1 }));
           updated += result.updated;
@@ -190,27 +197,22 @@ export function CatalogPage() {
           {['', 'table', 'view', 'mv'].map(kind => <button key={kind} type="button" aria-pressed={current.kind === kind}
             onClick={() => changeFilter({ kind })}>{kind ? label(kind) : t('全部对象')}</button>)}
         </div>
-        <select value={current.layer} onChange={event => changeFilter({ layer: event.target.value })} aria-label={t('表类型')}>
-          <option value="">{t('表类型')}</option>
-          {['dim', 'dtl', 'fct', 'tpc', 'app', 'tmp'].map(l => <option key={l} value={l}>{label(l)}</option>)}
-        </select>
         <label className="check"><input type="checkbox" checked={showHidden} onChange={event => {
           scroll.current?.scrollTo(0, 0);
           setShowHidden(event.target.checked);
         }} />{t('显示隐藏项')}</label>
-        <label className="check"><input type="checkbox" checked={!objects} onChange={event => setSearchTab(savedSearchTab = event.target.checked ? 'columns' : 'objects')} />{t('搜索字段')}</label>
-        {objects && <label className="check"><input type="checkbox" checked={current.expanded} onChange={event => changeFilter({ expanded: event.target.checked })} />{t('展开字段')}</label>}
-        <button type="button" className="catalog-update" disabled={syncing || sampleProgress !== undefined || !scopes.size} onClick={refresh}>
-          {syncing ? <><span className="busy-spinner" />{t('同步中…')}</> : t('更新表')}
+        <label className="check"><input type="checkbox" checked={current.expanded} onChange={event => changeFilter({ expanded: event.target.checked })} />{t('展开字段')}</label>
+        <button type="button" disabled={!scope || syncing || sampleProgress !== undefined} onClick={refresh}>
+          {syncing ? <><span className="busy-spinner" />{t('更新表…')}</> : t('更新表')}
         </button>
-        <button type="button" disabled={!scope || pending || syncing || sampleProgress !== undefined} onClick={readSamples}>
-          {sampleProgress ?? t('读取示例')}
+        <button type="button" disabled={!scope || syncing || sampleProgress !== undefined} onClick={readSamples}>
+          {sampleProgress ? <><span className="busy-spinner" />{sampleProgress}</> : t('读取示例')}
         </button>
       </div>
       <div className="toolbar-row catalog-search-row catalog-presets">
         <div className="catalog-search-actions">
           <div className="catalog-search-field">
-            <input ref={searchInput} className="search-input" type="search" value={q} onChange={event => setQ(event.target.value)} placeholder={t(objects ? '搜索表名' : '搜索字段名')} aria-label={t('搜索')} autoFocus />
+            <input ref={searchInput} className="search-input" type="search" value={q} onChange={event => setQ(event.target.value)} placeholder={t('搜索表名或字段名')} aria-label={t('搜索')} autoFocus />
             {q && <button type="button" className="catalog-search-clear icon-button" title={t('清除搜索')} aria-label={t('清除搜索')} onClick={() => {
               setQ('');
               update({ q: '' });
@@ -230,13 +232,13 @@ export function CatalogPage() {
       </div>
     </form>
     <div className="catalog-scroll" ref={scroll}>
-      {scope && !pending ? <CatalogResults key={`${path}:${version}:${objects ? 0 : sampleVersion}`} path={path} objects={objects} expanded={objects && current.expanded} displayVersion={displayVersion}
+      {scope && !pending ? <CatalogResults key={`${path}:${version}`} path={path} expanded={current.expanded} displayVersion={displayVersion}
         root={scroll} order={quick.order} moveToTop={moveToTop} sampleVersions={sampleVersions}
         hidden={quick.hidden} showHidden={showHidden} toggleHidden={toggleHidden}
         bottom={quick.bottom} toggleBottom={toggleBottom} highlight={highlight}
         saveOrder={(keys, group) => saveQuick({ ...quick, [group]: keys })} />
-        : <table className={'reports-table ' + (objects ? 'catalog-table' : 'catalog-fields')}><CatalogHead objects={objects} /><tbody>
-          <TableState columns={objects ? 5 : 7} loading={pending || status.loading} error={scope ? undefined : status.error} empty />
+        : <table className="reports-table catalog-table"><CatalogHead objects /><tbody>
+          <TableState columns={5} loading={pending || status.loading} error={scope ? undefined : status.error} empty />
         </tbody></table>}
     </div>
     {name !== undefined && <Modal title={t('保存为快筛')} onClose={() => setName(undefined)}
@@ -273,15 +275,15 @@ export function CatalogPage() {
   </main>;
 }
 
-function CatalogHead({ objects, nested, sampleAction }: { objects?: boolean; nested?: boolean; sampleAction?: React.ReactNode }) {
+function CatalogHead({ objects, fields, nested, sampleAction }: { objects?: boolean; fields?: boolean; nested?: boolean; sampleAction?: React.ReactNode }) {
   return <thead>{objects
-    ? <tr><th>{t('名称')}</th><th>{t('类型')}</th><th>{t('注释')}</th><th>{t('行数')}</th><th>{t('大小')}</th></tr>
+    ? <tr><th>{t('名称')}</th>{fields && <th>{t('字段')}</th>}<th>{t('类型')}</th><th>{t('注释')}</th><th>{t('行数')}</th><th>{t('大小')}</th></tr>
     : <tr>{!nested && <th>{t('所在对象')}</th>}<th>{t('字段')}</th><th>{t('类型')}</th><th>{t('注释')}</th><th><div className="catalog-sample-head">{t('示例值')}{sampleAction}</div></th><th>{t('注意事项')}</th><th>{t('规则')}</th></tr>}
   </thead>;
 }
 
-function CatalogResults({ path, objects, expanded, root, order, moveToTop, hidden, showHidden, toggleHidden, bottom, toggleBottom, saveOrder, highlight, sampleVersions, displayVersion }: {
-  path: string; objects: boolean; expanded: boolean; root: React.RefObject<HTMLDivElement>; displayVersion: number;
+function CatalogResults({ path, expanded, root, order, moveToTop, hidden, showHidden, toggleHidden, bottom, toggleBottom, saveOrder, highlight, sampleVersions, displayVersion }: {
+  path: string; expanded: boolean; root: React.RefObject<HTMLDivElement>; displayVersion: number;
   order: string[]; moveToTop: (key: string) => void; saveOrder: (order: string[], group: OrderGroup) => boolean;
   hidden: string[]; showHidden: boolean; toggleHidden: (key: string) => void;
   bottom: string[]; toggleBottom: (key: string) => void;
@@ -289,7 +291,7 @@ function CatalogResults({ path, objects, expanded, root, order, moveToTop, hidde
   sampleVersions: Record<string, number>;
 }) {
   const [page, setPage] = useState(0);
-  const [rows, setRows] = useState<(ObjectRow | ColumnRow)[]>([]);
+  const [rows, setRows] = useState<ObjectRow[]>([]);
   const [hasMore, setHasMore] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -298,6 +300,8 @@ function CatalogResults({ path, objects, expanded, root, order, moveToTop, hidde
   const [ruleTarget, setRuleTarget] = useState<RuleTarget>();
   const [ruleVersions, setRuleVersions] = useState<Record<string, number>>({});
   const displayKey = `${displayVersion}:${showHidden}`;
+  // The field column appears only when some loaded object matched by field name.
+  const showFields = rows.some(row => row.fields);
   const loadedDisplay = useRef(displayKey);
   const scrollTop = useRef<number>();
   const end = useRef<HTMLDivElement>(null);
@@ -329,7 +333,7 @@ function CatalogResults({ path, objects, expanded, root, order, moveToTop, hidde
   useEffect(() => {
     let live = true;
     const replace = loadedDisplay.current !== displayKey;
-    const load = (index: number) => loadCatalogPage(path, index, objects ? order : [], showHidden ? [] : hidden, objects ? bottom : []);
+    const load = (index: number) => loadCatalogPage(path, index, order, showHidden ? [] : hidden, bottom);
     if (replace) {
       setLoading(true);
       setError('');
@@ -432,8 +436,8 @@ function CatalogResults({ path, objects, expanded, root, order, moveToTop, hidde
     return () => observer.disconnect();
   }, [loading, error, hasMore, root]);
   return <>
-    <table className={'reports-table ' + (objects ? 'catalog-table' : 'catalog-fields')}>
-      <CatalogHead objects={objects} />
+    <table className={'reports-table catalog-table' + (showFields ? ' catalog-field-search' : '')}>
+      <CatalogHead objects fields={showFields} />
       <tbody onDragOver={event => {
         const target = dropTarget(event);
         if (target) {
@@ -453,10 +457,8 @@ function CatalogResults({ path, objects, expanded, root, order, moveToTop, hidde
         }
         finishDrag();
       }}>
-        <TableState columns={objects ? 5 : 7} loading={loading} error={error || undefined} empty={!rows.length} />
-        {rows.map((row, index) => 'object_key' in row
-          ? <CatalogColumn key={row.key} row={row} parent={row.object_key} openRules={setRuleTarget} highlight={highlight} />
-          : <CatalogObject key={row.key} row={row} expanded={expandedRows[row.key] ?? expanded} openRules={setRuleTarget} version={ruleVersions[row.key] ?? 0} batchSampleVersion={sampleVersions[row.key] ?? 0}
+        <TableState columns={showFields ? 6 : 5} loading={loading} error={error || undefined} empty={!rows.length} />
+        {rows.map((row, index) => <CatalogObject key={row.key} row={row} showFields={showFields} expanded={expandedRows[row.key] ?? expanded} openRules={setRuleTarget} version={ruleVersions[row.key] ?? 0} batchSampleVersion={sampleVersions[row.key] ?? 0}
             onToggle={() => setExpandedRows(current => ({ ...current, [row.key]: !(current[row.key] ?? expanded) }))}
             highlight={highlight}
             onTop={() => moveToTop(row.key)}
@@ -492,8 +494,8 @@ function marked(text: string, pattern?: RegExp) {
   return pattern ? text.split(pattern).map((part, index) => index % 2 ? <mark className="catalog-match" key={index}>{part}</mark> : part) : text;
 }
 
-function CatalogObject({ row, expanded, openRules, version, batchSampleVersion, onToggle, orderHandle, dropSide, onTop, hidden, onHide, bottom, onBottom, highlight }: {
-  row: ObjectRow; expanded: boolean;
+function CatalogObject({ row, showFields, expanded, openRules, version, batchSampleVersion, onToggle, orderHandle, dropSide, onTop, hidden, onHide, bottom, onBottom, highlight }: {
+  row: ObjectRow; showFields: boolean; expanded: boolean;
   openRules: (target: RuleTarget) => void; version: number; batchSampleVersion: number; onToggle: () => void;
   orderHandle: React.ReactNode; dropSide?: 'before' | 'after';
   onTop: () => void;
@@ -515,7 +517,7 @@ function CatalogObject({ row, expanded, openRules, version, batchSampleVersion, 
   const copyStructure = async () => {
     try {
       const text = api<CatalogDetail>(detailPath, { cache: 'no-store' }).then(data =>
-        tableStructureTsv(row.name, [t('表名'), t('字段名'), t('字段类型'), t('示例值')], data.columns));
+        tableStructureTsv(row.name, [t('字段名'), t('字段类型'), t('示例值')], data.columns));
       if (typeof ClipboardItem !== 'undefined' && navigator.clipboard.write) {
         const blob = text.then(value => new Blob([value], { type: 'text/plain' }));
         await Promise.all([blob, navigator.clipboard.write([new ClipboardItem({ 'text/plain': blob })])]);
@@ -565,18 +567,19 @@ function CatalogObject({ row, expanded, openRules, version, batchSampleVersion, 
         </div>
         {row.cn_name && <small className="catalog-cn muted">{row.cn_name}</small>}
       </td>
+      {showFields && <td title={row.fields ?? ''}>{row.fields && marked(row.fields, highlight)}</td>}
       <td>{label(row.kind)}</td>
       <EditableCell rowKey={row.key} field="description" value={row.description} fallback={row.comment} labelText={t('注释')} />
       <td title={number(count)}>{shortCount}</td><td>{bytes(row.props?.size_bytes)}</td>
     </tr>
-    {expanded && <tr className="catalog-expanded-row"><td className="catalog-expanded" colSpan={5}>
+    {expanded && <tr className="catalog-expanded-row"><td className="catalog-expanded" colSpan={showFields ? 6 : 5}>
       <table className="reports-table catalog-fields catalog-nested" aria-label={t('字段') + ' · ' + row.name}>
         <CatalogHead nested sampleAction={<button type="button" disabled={reading || detail.loading || !columns.length || !!row.is_deleted} onClick={readSamples}>
           {reading ? t('读取中…') : t('读取')}
         </button>} />
         <tbody>
           <TableState columns={6} loading={detail.loading} error={detail.error} empty={!columns.length} />
-          {columns.map(column => <CatalogColumn key={column.key} row={column} parent={row.key} nested sampleVersion={sampleVersion + batchSampleVersion} openRules={openRules} rules={detail.data?.rules.filter(rule => rule.target_key === column.key)} />)}
+          {columns.map(column => <CatalogColumn key={column.key} row={column} parent={row.key} nested highlight={highlight} sampleVersion={sampleVersion + batchSampleVersion} openRules={openRules} rules={detail.data?.rules.filter(rule => rule.target_key === column.key)} />)}
         </tbody>
         <tfoot><tr><td colSpan={5}>{t('对象规则')}</td><RulesCell rules={detail.data?.rules.filter(rule => rule.target_key === row.key)} onClick={() => openRules({ objectKey: row.key, key: row.key, name: row.name })} /></tr></tfoot>
       </table>
@@ -616,6 +619,9 @@ function EditableCell({ rowKey, field, value, fallback, labelText }: { rowKey: s
   const [busy, setBusy] = useState(false);
   const button = useRef<HTMLButtonElement>(null);
   const restoreFocus = useRef(false);
+  const area = useRef<HTMLTextAreaElement>(null);
+  const shift = useRef(false);
+  const submit = useRef(() => {});
   const manual = savedValue === undefined ? value : savedValue;
   const display = manual ?? fallback ?? '';
   useEffect(() => {
@@ -629,7 +635,8 @@ function EditableCell({ rowKey, field, value, fallback, labelText }: { rowKey: s
     if (text === display) { close(); return; }
     setBusy(true);
     try {
-      const stored = text.trim() ? text : objectComment ? '' : null;
+      // A cleared comment stays empty instead of falling back to the database comment.
+      const stored = text.trim() ? text : objectComment || field === 'meaning' ? '' : null;
       await post('/api/m/' + (objectComment ? 'object_biz' : 'column_biz'), { key: rowKey, [field]: stored }, 'PUT');
       setSavedValue(stored);
       close();
@@ -638,13 +645,29 @@ function EditableCell({ rowKey, field, value, fallback, labelText }: { rowKey: s
     finally { setBusy(false); }
   };
   const beginEdit = () => { if (draft === undefined) setDraft(display); };
+  submit.current = () => { if (!busy && draft !== undefined) void save(draft); };
+  const editing = draft !== undefined;
+  useEffect(() => {
+    const element = area.current;
+    if (!element) return;
+    // An Enter the IME does not use inserts a line break. This also covers IMEs such as Sogou whose Enter keydown reads as keyCode 229.
+    const onLineBreak = (event: InputEvent) => {
+      if (!['insertLineBreak', 'insertParagraph'].includes(event.inputType) || shift.current) return;
+      event.preventDefault();
+      submit.current();
+    };
+    element.addEventListener('beforeinput', onLineBreak);
+    return () => element.removeEventListener('beforeinput', onLineBreak);
+  }, [editing]);
   return <td className={objectComment ? 'catalog-edit catalog-object-comment' : 'catalog-edit'} title={display}
     onDoubleClick={objectComment ? undefined : beginEdit}>
     {draft === undefined ? <button ref={button} className={manual == null && fallback ? 'inherited' : ''} aria-label={t('编辑{0}', labelText) + (display ? ' · ' + display : '')} onDoubleClick={objectComment ? beginEdit : undefined} onClick={event => { if (event.detail === 0) setDraft(display); }}>{display || '—'}</button>
-      : <textarea autoFocus rows={2} aria-label={labelText} value={draft} readOnly={busy} onChange={event => setDraft(event.target.value)} onKeyDown={event => {
+      : <textarea ref={area} autoFocus rows={2} aria-label={labelText} value={draft} readOnly={busy} onChange={event => setDraft(event.target.value)}
+        onKeyDown={event => {
+        shift.current = event.shiftKey;
         if (event.nativeEvent.isComposing || event.keyCode === 229) return;
         if (event.key === 'Escape' && !busy) { event.preventDefault(); setDraft(undefined); }
-        if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); if (!busy) void save(draft); }
+        if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); submit.current(); }
       }} />}
   </td>;
 }

@@ -53,8 +53,9 @@ pub fn upsert(db: &Connection, spec: &Spec, body: &Map<String, Value>) -> Result
     let pk_value = body.get(spec.pk).filter(|v| !v.is_null() && v.as_str() != Some(""));
     let values: Vec<(&str, SqlValue)> = spec.columns.iter().filter(|c| body.contains_key(**c)).map(|&column| {
         let value = &body[column];
-        let value = if spec.table == "object_biz" && column == "description" && value.as_str() == Some("") {
-            // Explicitly cleared directory comment. NULL still inherits the database comment.
+        let comment = matches!((spec.table, column), ("object_biz", "description") | ("column_biz", "meaning"));
+        let value = if comment && value.as_str() == Some("") {
+            // Explicitly cleared comment. NULL still inherits the database comment.
             SqlValue::Text(String::new())
         } else { to_sql(value) };
         (column, value)

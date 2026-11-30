@@ -25,7 +25,7 @@ input[type=checkbox]{width:15px;height:15px;margin:0;accent-color:#5264f6}
 .workbench-message{position:fixed;bottom:46px;left:50%;transform:translateX(-50%);z-index:25;max-width:min(600px,80vw);padding:8px 14px;border:1px solid var(--ui-border);border-radius:7px;background:#fff;color:#475569;box-shadow:0 3px 12px #17203318;pointer-events:none;animation:toast-lifetime 3s ease both}
 @keyframes toast-lifetime{0%,90%{opacity:1}100%{opacity:0}}
 .source-error{color:#b42318;overflow-wrap:anywhere}.source-hint{font-size:12px;color:var(--ui-text);line-height:1.6;margin:8px 0 0}
-.busy-spinner{width:11px;height:11px;border:2px solid currentColor;border-right-color:transparent;border-radius:50%;animation:spin .8s linear infinite}@keyframes spin{to{transform:rotate(360deg)}}
+.busy-spinner{display:inline-block;width:12px;height:12px;margin-right:6px;border:2px solid currentColor;border-right-color:transparent;border-radius:50%;vertical-align:-2px;animation:spin .8s linear infinite}@keyframes spin{to{transform:rotate(360deg)}}
 .modal{width:440px;border:0;border-radius:14px;padding:22px;box-shadow:0 24px 80px #17203355}.modal::backdrop{background:#13182b88}.modal-actions{display:flex;justify-content:flex-end;gap:9px;margin-top:17px}
 
 /* MyMeta additions, built from the same tokens */
@@ -77,6 +77,7 @@ code{font:11px Consolas,ui-monospace,monospace;color:#344372}
 .column-table th:nth-child(2){width:18%}.column-table th:nth-child(3){width:16%}.column-table th:nth-child(6){width:60px}.column-table th:last-child,.rule-table th:last-child{width:100px}
 .relation-table th:last-child{width:180px}.metric-table th:last-child{width:180px}.todo-table th:last-child{width:300px}.todo-table th:nth-child(1){width:190px}
 .catalog-table>thead th{width:11%}.catalog-table>thead th:nth-child(1){width:33%}.catalog-table>thead th:nth-child(3){width:34%}
+.catalog-field-search>thead th:nth-child(1){width:26%}.catalog-field-search>thead th:nth-child(2){width:18%}.catalog-field-search>thead th:nth-child(3){width:11%}.catalog-field-search>thead th:nth-child(4){width:23%}
 .catalog-page{display:grid;grid-template-rows:auto auto minmax(0,1fr);min-height:0;overflow:hidden;row-gap:12px}
 .catalog-page .toolbar-row{margin-top:0}
 .catalog-scroll{overflow:auto;scrollbar-gutter:stable}

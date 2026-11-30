@@ -93,7 +93,7 @@ async fn run() -> bool {
     tokio::spawn(async move {
         let mut trigger = "startup";
         loop {
-            sync::run(&scheduler, None, trigger).await;
+            sync::run(&scheduler, None, None, trigger).await;
             trigger = "schedule";
             let minutes = sync::interval_minutes(&scheduler.db.lock().unwrap());
             // Changing settings restarts the wait, so a new interval applies right away.

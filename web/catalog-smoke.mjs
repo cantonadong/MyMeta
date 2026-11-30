@@ -11,11 +11,11 @@ const storage = new Map();
 globalThis.location = { search: '?mock' };
 globalThis.localStorage = { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) };
 const { defaultFilters, matchingObjects, moveObject, readQuickFilters, searchPattern, tableStructureTsv, writeQuickFilters } = await loadTs('./src/catalogPreferences.ts');
-assert.equal(tableStructureTsv('events', ['Table', 'Field', 'Type', 'Sample'], [
+assert.equal(tableStructureTsv('events', ['Field', 'Type', 'Sample'], [
   { name: 'payload', data_type: 'text', sample: 'one\t"two"\nthree', is_deleted: 0 },
   { name: 'private', data_type: 'text', sample: 'hidden', is_deleted: 0, is_sensitive: 1 },
   { name: 'old', data_type: 'text', sample: 'obsolete', is_deleted: 1 },
-]), 'Table\tField\tType\tSample\nevents\tpayload\ttext\t"one\t""two""\nthree"\nevents\tprivate\ttext\t');
+]), 'events\nField\tType\tSample\npayload\ttext\t"one\t""two""\nthree"\nprivate\ttext\t');
 assert.equal(searchPattern(' \t'), undefined);
 const highlights = 'VIEW view_count v1.2 v1x2 (测试)'.split(searchPattern('view view_count v1.2 (测试)'));
 assert.deepEqual(highlights.filter((_, index) => index % 2), ['VIEW', 'view_count', 'v1.2', '(测试)']);
@@ -75,6 +75,9 @@ assert.equal((await get('objects?' + twoTerms)).total, 0);
 assert.deepEqual((await get('objects?q=dtl%2020')).rows.map(row => row.name), ['btd6mobile_cd_dtl_event_20']);
 const namedFields = await get('columns?q=' + encodeURIComponent(first.rows[0].name));
 assert.equal(namedFields.total, 0);
+const byField = await get('objects?q=country');
+assert.ok(byField.total > 0 && byField.rows.every(row => row.name.includes('country') || row.fields?.includes('country')));
+assert.ok(byField.rows.some(row => !row.name.includes('country') && row.fields === 'country'));
 assert.ok((await get('columns?q=country')).rows.every(row => row.name.includes('country')));
 const { scopes } = await get('settings');
 await mockApi('/api/settings', { method: 'PUT', body: JSON.stringify({ scopes: [{ ...scopes[0], display_name: 'Production' }, scopes[1]] }) }, '');
@@ -86,7 +89,7 @@ const detailPath = 'object?key=' + encodeURIComponent(key);
 const column = (await get(detailPath)).columns[0];
 const expandedSearch = await get(detailPath + '&q=country');
 assert.deepEqual(expandedSearch.columns.map(row => row.name), ['country']);
-assert.ok(!(await get('objects?q=country')).rows.some(row => row.key === key));
+assert.equal((await get('objects?q=country')).rows.find(row => row.key === key)?.fields, 'country');
 await put('object_biz', { key, description: 'table description' });
 await put('column_biz', { key: column.key, meaning: 'meaning', sample: '{"x":1}', notes: 'notes' });
 await put('column_biz', { key: column.key, meaning: 'new meaning' });

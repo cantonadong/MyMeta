@@ -100,7 +100,7 @@ pub fn template(db: &Connection, key: &str) -> Result<String, String> {
     lines.push("SELECT".into());
     for (i, (column, meaning)) in columns.iter().enumerate() {
         let comma = if i + 1 < columns.len() { "," } else { "" };
-        lines.push(format!("    {}{comma}{}", identifier(column), meaning.as_ref().map(|m| format!("  -- {}", m.replace('\n', " "))).unwrap_or_default()));
+        lines.push(format!("    {}{comma}{}", identifier(column), meaning.as_ref().filter(|m| !m.is_empty()).map(|m| format!("  -- {}", m.replace('\n', " "))).unwrap_or_default()));
     }
     lines.push(format!("FROM {}", quoted(key).0));
     let mut conditions: Vec<String> = Vec::new();
@@ -156,7 +156,7 @@ pub struct TableSampleQuery {
 }
 
 fn recent_table_sample(db: &Connection, key: &str) -> rusqlite::Result<bool> {
-    db.query_row("SELECT EXISTS(SELECT 1 FROM table_sample_read WHERE key = ? AND read_at >= strftime('%Y-%m-%dT%H:%M:%SZ','now','-1 month','floor'))",
+    db.query_row("SELECT EXISTS(SELECT 1 FROM table_sample_read WHERE key = ? AND read_at >= strftime('%Y-%m-%dT%H:%M:%SZ','now','-30 days'))",
         [key], |row| row.get(0))
 }
 
@@ -331,9 +331,9 @@ mod tests {
         assert_eq!(samples[2]["sample"], "private");
         assert!(recent_table_sample(&db, "d.s.events").unwrap());
         assert!(!recent_table_sample(&db, "d.s.other").unwrap());
-        db.execute("UPDATE table_sample_read SET read_at = strftime('%Y-%m-%dT%H:%M:%SZ','now','-10 days')", []).unwrap();
+        db.execute("UPDATE table_sample_read SET read_at = strftime('%Y-%m-%dT%H:%M:%SZ','now','-29 days')", []).unwrap();
         assert!(recent_table_sample(&db, "d.s.events").unwrap());
-        db.execute("UPDATE table_sample_read SET read_at = strftime('%Y-%m-%dT%H:%M:%SZ','now','-32 days')", []).unwrap();
+        db.execute("UPDATE table_sample_read SET read_at = strftime('%Y-%m-%dT%H:%M:%SZ','now','-31 days')", []).unwrap();
         assert!(!recent_table_sample(&db, "d.s.events").unwrap());
         assert_eq!(save_table_samples(&mut db, "d.s.events", &[json!({"key":"d.s.events.a","sample":"latest"})], [Some("latest".into())]).unwrap(), 0);
         assert!(recent_table_sample(&db, "d.s.events").unwrap());

@@ -1,4 +1,4 @@
-export const defaultFilters = { tab: 'objects', q: '', scope: '', kind: '', layer: '', expanded: false };
+export const defaultFilters = { tab: 'objects', q: '', scope: '', kind: '', expanded: false };
 export type CatalogFilters = typeof defaultFilters;
 export type QuickFilters = { order: string[]; hidden: string[]; bottom: string[]; presets: { name: string; filters: CatalogFilters; terms: string[] }[] };
 
@@ -29,10 +29,10 @@ export function writeQuickFilters(preferences: QuickFilters) {
 export function tableStructureTsv(table: string, headers: string[], columns: {
   name: string; data_type: string; sample: string | null; is_deleted: number; is_sensitive?: number | null;
 }[]) {
+  // The table name is a line of its own above the field header.
   const rows = columns.filter(column => !column.is_deleted).map(column =>
-    [table, column.name, column.data_type, column.is_sensitive ? '' : column.sample ?? '']);
-  if (!rows.length) rows.push([table, '', '', '']);
-  return [headers, ...rows].map(row => row.map(value => /[\t\r\n"]/.test(value) ? '"' + value.replaceAll('"', '""') + '"' : value).join('\t')).join('\n');
+    [column.name, column.data_type, column.is_sensitive ? '' : column.sample ?? '']);
+  return [[table], headers, ...rows].map(row => row.map(value => /[\t\r\n"]/.test(value) ? '"' + value.replaceAll('"', '""') + '"' : value).join('\t')).join('\n');
 }
 
 export async function matchingObjects(loadPage: (page: number) => Promise<{ total: number; rows: { key: string; object_key?: string }[] }>) {

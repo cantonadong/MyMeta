@@ -154,8 +154,12 @@ async fn put_settings(State(s): St, Json(body): Json<Map<String, Value>>) -> Api
     Ok(Json(settings_json(&db)))
 }
 
-async fn run_sync(State(s): St, body: Option<Json<Scope>>) -> ApiResult {
-    let ids = sync::run(&s, body.map(|Json(scope)| scope), "manual").await;
+#[derive(Deserialize)]
+struct SyncRequest { #[serde(flatten)] scope: Scope, #[serde(default)] filter: Option<sync::Filter> }
+
+async fn run_sync(State(s): St, body: Option<Json<SyncRequest>>) -> ApiResult {
+    let (scope, filter) = body.map_or((None, None), |Json(request)| (Some(request.scope), request.filter));
+    let ids = sync::run(&s, scope, filter.as_ref(), "manual").await;
     let db = s.db.lock().unwrap();
     let runs = ids.iter().map(|id| rows(&db, "SELECT * FROM sync_run WHERE id = ?", &[id]).map(|mut r| r.pop().unwrap_or_default())).collect::<Result<Vec<_>, _>>()?;
     Ok(Json(json!(runs)))
@@ -179,7 +183,7 @@ async fn sync_status(State(s): St) -> ApiResult {
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
-struct ListQuery { q: String, terms: String, scope: String, kind: String, product: String, layer: String, status: String, key: String, run: Option<i64>, tmp: bool, deleted: bool, page: i64, sort: String }
+struct ListQuery { q: String, terms: String, fields: String, scope: String, kind: String, product: String, layer: String, status: String, key: String, run: Option<i64>, tmp: bool, deleted: bool, page: i64, sort: String }
 
 pub(crate) fn search_terms(text: &str, preset: &str) -> Result<Vec<String>, (StatusCode, String)> {
     let terms: Vec<String> = if preset.is_empty() { Vec::new() } else {
@@ -270,13 +274,37 @@ fn object_page(s: &AppState, q: ListQuery, view: &CatalogView) -> ApiResult {
         _ => None,
     };
     let mut order = sort.unwrap_or("o.name, o.key").to_owned();
-    let terms = search_terms(&q.q, &q.terms)?;
+    // Quick-filter terms match object names; legacy field quick filters match field names.
+    let terms = search_terms("", &q.terms)?;
     for term in &terms {
         args.push(Box::new(like(term)));
         let n = args.len();
         filter.push_str(&format!(" AND o.name LIKE ?{n} ESCAPE '\\'"));
     }
-    if sort.is_none() && let Some(term) = terms.last() {
+    let field_terms = search_terms("", &q.fields)?;
+    let field_filter = column_search(&field_terms, &mut args);
+    let matched_fields = |condition: &str| format!("(SELECT group_concat(name, ', ') FROM (SELECT c.name FROM column_tech c WHERE c.object_key = o.key AND c.is_deleted = 0{field_filter}{condition} ORDER BY c.ordinal))");
+    if !field_terms.is_empty() { filter.push_str(&format!(" AND EXISTS (SELECT 1 FROM column_tech c WHERE c.object_key = o.key AND c.is_deleted = 0{field_filter})")); }
+    let mut matched = if field_terms.is_empty() { "NULL".to_owned() } else { matched_fields("") };
+    // The search box matches the object name, or one field name containing every keyword.
+    let keywords = search_terms(&q.q, "")?;
+    let mut name_first = None;
+    if !keywords.is_empty() {
+        let mut name_match = Vec::new();
+        let mut column_match = String::new();
+        for keyword in &keywords {
+            args.push(Box::new(like(keyword)));
+            let n = args.len();
+            name_match.push(format!("o.name LIKE ?{n} ESCAPE '\\'"));
+            column_match.push_str(&format!(" AND c.name LIKE ?{n} ESCAPE '\\'"));
+        }
+        let name_match = format!("({})", name_match.join(" AND "));
+        filter.push_str(&format!(" AND ({name_match} OR EXISTS (SELECT 1 FROM column_tech c WHERE c.object_key = o.key AND c.is_deleted = 0{field_filter}{column_match}))"));
+        matched = format!("CASE WHEN {name_match} THEN {matched} ELSE {} END", matched_fields(&column_match));
+        name_first = Some(name_match);
+    }
+    if sort.is_none() && let Some(term) = keywords.last().or(terms.last()) {
+        args.push(Box::new(like(term)));
         let n = args.len();
         args.push(Box::new(term.to_lowercase()));
         order = format!("lower(o.name) <> ?{}, o.name LIKE ?{n} ESCAPE '\\' DESC, o.name, o.key", args.len());
@@ -290,9 +318,10 @@ fn object_page(s: &AppState, q: ListQuery, view: &CatalogView) -> ApiResult {
         args.push(Box::new(json!(view.bottom).to_string()));
         order = format!("COALESCE((WITH bottom AS MATERIALIZED (SELECT value, CAST(key AS INTEGER) + 1 AS pos FROM json_each(?{})) SELECT pos FROM bottom WHERE value = o.key LIMIT 1), 0), {order}", args.len());
     }
+    if let Some(name_match) = name_first { order = format!("{name_match} DESC, {order}"); }
     let refs: Vec<&dyn ToSql> = args.iter().map(|a| a.as_ref()).collect();
     let db = s.db.lock().unwrap();
-    page(&db, "o.key, o.scope, o.name, o.kind, o.comment, o.props, o.naming, o.is_deleted, o.synced_at, b.cn_name, b.description, COALESCE(b.layer, json_extract(o.naming, '$.layer')) AS layer, COALESCE(b.product, json_extract(o.naming, '$.product')) AS product, (SELECT COUNT(*) FROM column_tech c WHERE c.object_key = o.key AND c.is_deleted = 0) AS column_count",
+    page(&db, &format!("o.key, o.scope, o.name, o.kind, o.comment, o.props, o.naming, o.is_deleted, o.synced_at, b.cn_name, b.description, COALESCE(b.layer, json_extract(o.naming, '$.layer')) AS layer, COALESCE(b.product, json_extract(o.naming, '$.product')) AS product, (SELECT COUNT(*) FROM column_tech c WHERE c.object_key = o.key AND c.is_deleted = 0) AS column_count, {matched} AS fields"),
         &format!("FROM object_tech o LEFT JOIN object_biz b ON b.key = o.key WHERE 1 = 1{filter}"), &order, &refs, q.page)
 }
 
@@ -417,7 +446,13 @@ mod tests {
         assert!(browse["rows"].as_array().unwrap().iter().all(|row| row["name"] != "z_target"));
         let preset = r#"["z_target"]"#;
         let Json(field_only) = object_page(&state, query("needle", preset), &CatalogView::default()).unwrap();
-        assert_eq!(field_only["total"], 0);
+        assert_eq!(field_only["total"], 1);
+        assert_eq!(field_only["rows"][0]["fields"], "needle");
+        let Json(name_hit) = object_page(&state, query("z_tar", ""), &CatalogView::default()).unwrap();
+        assert_eq!(name_hit["total"], 1);
+        assert!(name_hit["rows"][0]["fields"].is_null());
+        let Json(any_field) = object_page(&state, query("needle extra", ""), &CatalogView::default()).unwrap();
+        assert_eq!(any_field["total"], 0);
         let Json(objects) = object_page(&state, query("z_target", ""), &CatalogView {
             order: vec!["demo.public.a_01".into()], ..Default::default()
         }).unwrap();
@@ -434,6 +469,11 @@ mod tests {
         assert_eq!(cleared["rows"][0]["comment"], "database comment");
         let Json(table_only) = column_page(&state, query("z_target", ""), &[]).unwrap();
         assert_eq!(table_only["total"], 0);
+        let Json(by_field) = object_page(&state, ListQuery { fields: r#"["needle"]"#.into(), ..query("", r#"["z_"]"#) }, &CatalogView::default()).unwrap();
+        assert_eq!(by_field["total"], 1);
+        assert_eq!(by_field["rows"][0]["fields"], "needle");
+        let Json(no_field) = object_page(&state, ListQuery { fields: r#"["needle"]"#.into(), ..query("", r#"["a_"]"#) }, &CatalogView::default()).unwrap();
+        assert_eq!(no_field["total"], 0);
         let Json(columns) = column_page(&state, query("needle", ""), &[]).unwrap();
         assert_eq!(columns["total"], 1);
         let Json(detail) = biz::object(State(state), Query(biz::ObjectQuery {

@@ -82,7 +82,7 @@ pub async fn cleanup(state: &AppState, manual_run: bool) -> Result<Value, String
     }
     for label in scopes {
         let scope = { let db = state.db.lock().unwrap(); sync::scope_profile(&db, &label).ok().map(|(p, schema)| sync::Scope { profile: p.name, schema, display_name: None }) };
-        if let Some(scope) = scope { sync::run(state, Some(scope), "cleanup").await; }
+        if let Some(scope) = scope { sync::run(state, Some(scope), None, "cleanup").await; }
     }
     Ok(json!({ "dropped": dropped, "failed": failed }))
 }
