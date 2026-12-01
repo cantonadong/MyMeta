@@ -1,12 +1,12 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { api, confirmBeforeLeaving, Page, post, toast } from './api';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { api, confirmBeforeLeaving, del, Page, post, toast } from './api';
 import { go } from './App';
 import { bytes, columnType, isTemporary, label, number, utc } from './format';
 import { t } from './i18n';
 import { RuleEditor } from './ObjectPage';
 import { Field, Modal } from './ui';
 import { Icon } from './Icon';
-import { CatalogFilters, defaultFilters, matchingObjects, moveObject, QuickFilters, readQuickFilters, searchPattern, tableStructureTsv, writeQuickFilters } from './catalogPreferences';
+import { CatalogFilters, defaultFilters, fieldNotes, matchingObjects, ruleValues, moveObject, parseQuickFilters, QuickFilters, readLegacyQuickFilters, searchPattern, tableStructureTsv } from './catalogPreferences';
 
 type OrderGroup = 'order' | 'bottom';
 
@@ -47,14 +47,27 @@ function loadCatalogPage(path: string, page: number, order: string[], hidden: st
 
 // Filters survive navigating to an object and back.
 let saved = defaultFilters;
-let savedPreset: string | undefined;
+// Quick filters and object order live in the `catalog` setting (database); this copy avoids a flash when returning to the page.
+let savedQuick: QuickFilters | undefined;
+let writes = Promise.resolve();
+const emptyQuick: QuickFilters = { order: [], hidden: [], hiddenColumns: [], bottom: [], presets: [], selected: '' };
+
+async function loadQuickFilters() {
+  const settings = await api<{ catalog?: unknown }>('/api/settings', { cache: 'no-store' });
+  if (settings.catalog) return parseQuickFilters(settings.catalog);
+  const legacy = readLegacyQuickFilters();
+  if (legacy) await post('/api/settings', { catalog: legacy }, 'PUT');
+  return legacy ?? emptyQuick;
+}
 
 export function CatalogPage() {
   const [filters, setFilters] = useState(saved);
   const [q, setQ] = useState(saved.q);
-  const [quick, setQuick] = useState(readQuickFilters);
+  const [loadedQuick, setQuick] = useState(savedQuick);
+  const [quickError, setQuickError] = useState<string>();
+  const quick = loadedQuick ?? emptyQuick;
   const [name, setName] = useState<string>();
-  const [selectedPreset, setSelectedPreset] = useState(() => savedPreset ?? quick.presets[0]?.name ?? '');
+  const selectedPreset = quick.selected;
   const [presetDraft, setPresetDraft] = useState<(QuickFilters['presets'][number] & { originalName: string; filterText: string })[]>();
   const [sampleProgress, setSampleProgress] = useState<string>();
   const [sampleVersion, setSampleVersion] = useState(0);
@@ -63,7 +76,20 @@ export function CatalogPage() {
   const [syncing, setSyncing] = useState(false);
   const [showHidden, setShowHidden] = useState(false);
   const [displayVersion, setDisplayVersion] = useState(0);
-  const selectPreset = (value: string) => { savedPreset = value; setSelectedPreset(value); };
+  useEffect(() => {
+    let live = true;
+    loadQuickFilters().then(value => { savedQuick = value; if (live) setQuick(value); }, (error: Error) => live && setQuickError(error.message));
+    return () => { live = false; };
+  }, []);
+  // Optimistic: the page updates at once and writes are sent in order, each carrying the full preferences.
+  const saveQuick = (next: QuickFilters) => {
+    if (!loadedQuick) return false;
+    savedQuick = next;
+    setQuick(next);
+    writes = writes.then(() => post('/api/settings', { catalog: next }, 'PUT')).then(() => undefined, () => toast(t('无法保存目录设置')));
+    return true;
+  };
+  const selectPreset = (value: string) => { if (value !== quick.selected) saveQuick({ ...quick, selected: value }); };
   const update = (change: Partial<CatalogFilters>) => setFilters(current => (saved = { ...current, ...change }));
   const preset = quick.presets.find(item => item.name === selectedPreset);
   const current = { ...(preset?.filters ?? filters), q: filters.q };
@@ -74,10 +100,6 @@ export function CatalogPage() {
   const status = useApi<{ scopes: { label: string; profile: string; schema: string; display_name?: string | null }[] }>('/api/sync/status', version);
   const scopes = new Map((status.data?.scopes ?? []).filter(scope => scope.label).map(scope => [scope.label, scope.display_name || scope.label]));
   const scope = scopes.has(current.scope) ? current.scope : scopes.keys().next().value ?? '';
-  const saveQuick = (next: QuickFilters) => {
-    try { writeQuickFilters(next); setQuick(next); return true; }
-    catch { toast(t('无法保存目录设置')); return false; }
-  };
   const refresh = async () => {
     setSyncing(true);
     try {
@@ -91,21 +113,29 @@ export function CatalogPage() {
     } catch (error) { toast((error as Error).message); }
     finally { setSyncing(false); setVersion(value => value + 1); }
   };
-  const moveToTop = (key: string) => {
-    const order = [key, ...quick.order.filter(item => item !== key)];
-    if (saveQuick({ ...quick, order, bottom: quick.bottom.filter(item => item !== key) })) setDisplayVersion(value => value + 1);
+  // Each takes one key or a box-selected batch (in list order).
+  const moveToTop = (keys: string[]) => {
+    const moved = new Set(keys);
+    const order = [...keys, ...quick.order.filter(item => !moved.has(item))];
+    if (saveQuick({ ...quick, order, bottom: quick.bottom.filter(item => !moved.has(item)) })) setDisplayVersion(value => value + 1);
   };
-  const toggleBottom = (key: string) => {
-    const bottom = quick.bottom.includes(key) ? quick.bottom.filter(item => item !== key) : [...quick.bottom, key];
+  const setBottom = (keys: string[], on: boolean) => {
+    const moved = new Set(keys);
+    const bottom = [...quick.bottom.filter(item => !moved.has(item)), ...(on ? keys : [])];
     if (saveQuick({ ...quick, bottom })) setDisplayVersion(value => value + 1);
   };
-  const toggleHidden = (key: string) => {
-    const hiding = !quick.hidden.includes(key);
-    const hidden = hiding ? [...quick.hidden, key] : quick.hidden.filter(item => item !== key);
+  const setHidden = (keys: string[], hide: boolean) => {
+    const moved = new Set(keys);
+    const hidden = [...quick.hidden.filter(item => !moved.has(item)), ...(hide ? keys : [])];
     if (saveQuick({ ...quick, hidden })) {
-      if (hiding) setShowHidden(false);
+      if (hide) setShowHidden(false);
       setDisplayVersion(value => value + 1);
     }
+  };
+  // Fields are filtered in the page, so hiding one does not reload the list or move the scroll position.
+  const toggleHiddenColumn = (key: string) => {
+    const hiddenColumns = quick.hiddenColumns.includes(key) ? quick.hiddenColumns.filter(item => item !== key) : [...quick.hiddenColumns, key];
+    saveQuick({ ...quick, hiddenColumns });
   };
   const savePreset = () => {
     const title = name?.trim();
@@ -113,10 +143,7 @@ export function CatalogPage() {
     if (quick.presets.some(preset => preset.name === title)) { toast(t('已存在同名快筛')); return; }
     const terms = [...new Set([...(preset?.terms ?? []), q.trim()].filter(Boolean))];
     if (terms.length > 32) { toast(t('快筛最多包含 32 项搜索条件')); return; }
-    if (saveQuick({ ...quick, presets: [...quick.presets, { name: title, filters: { ...current, q: '', scope }, terms }] })) {
-      selectPreset(title);
-      setName(undefined);
-    }
+    if (saveQuick({ ...quick, presets: [...quick.presets, { name: title, filters: { ...current, q: '', scope }, terms }], selected: title })) setName(undefined);
   };
   useEffect(() => {
     const timer = setTimeout(() => setFilters(previous => previous.q === q ? previous : (saved = { ...previous, q })), 250);
@@ -177,15 +204,53 @@ export function CatalogPage() {
       toast(t('搜索关键词不能超过 64 个'));
       return;
     }
-    if (saveQuick({ ...quick, presets })) {
-      selectPreset(names[presetDraft.findIndex(item => item.originalName === selectedPreset)] ?? '');
-      setPresetDraft(undefined);
-    }
+    const selected = names[presetDraft.findIndex(item => item.originalName === selectedPreset)] ?? '';
+    if (saveQuick({ ...quick, presets, selected })) setPresetDraft(undefined);
   };
   const searchInput = useRef<HTMLInputElement>(null);
   const scroll = useRef<HTMLDivElement>(null);
+  const pageRef = useRef<HTMLElement>(null);
   useEffect(() => { scroll.current?.scrollTo(0, 0); }, [path, version]);
-  return <main className="reports-page catalog-page">
+  // Objects box-selected together (2 or more); their row actions then apply to all of them.
+  const [selection, setSelection] = useState<string[]>([]);
+  const marquee = useMarqueeCopy(pageRef, scroll, keys => setSelection(current => keys.length || current.length ? keys : current));
+  useEffect(() => {
+    setSelection([]);
+    if (scroll.current) clearMarks(scroll.current);
+  }, [path, version, displayVersion, showHidden]);
+  // Ctrl+A outside fields marks the loaded rows and copies every table name in the current result, in list order.
+  const copyAll = useRef<() => void>();
+  copyAll.current = () => {
+    if (!scope || pending || !loadedQuick) return;
+    for (const cell of scroll.current?.querySelectorAll('.catalog-table>tbody>tr[data-object-key]>td:is([data-column="name"],[data-column="kind"])') ?? []) cell.setAttribute('data-marquee', '');
+    let count = 0;
+    let empty = false;
+    const names = (async () => {
+      const all = new Set<string>();
+      for (let index = 0; ; index++) {
+        const data = await loadCatalogPage(path, index, quick.order, showHidden ? [] : quick.hidden, quick.bottom);
+        for (const row of data.rows) all.add(nameLine(row.name, label(row.kind)));
+        if (!data.rows.length || (index + 1) * 10 >= data.total) break;
+      }
+      count = all.size;
+      // Rejecting leaves the clipboard as it was.
+      if (!count) { empty = true; throw new Error('empty'); }
+      return [...all].join('\n');
+    })();
+    copyText(names).then(() => toast(t('已复制 {0} 个表名', count)), () => toast(empty ? t('没有匹配的对象') : t('复制失败')));
+  };
+  useEffect(() => {
+    const selectAll = (event: KeyboardEvent) => {
+      if (!(event.ctrlKey || event.metaKey) || event.altKey || event.key.toLowerCase() !== 'a' || event.repeat) return;
+      if (event.target instanceof Element && event.target.closest('input,textarea,select,[contenteditable="true"]')) return;
+      if (document.querySelector('dialog[open]')) return;
+      copyAll.current?.();
+    };
+    document.addEventListener('keydown', selectAll);
+    return () => document.removeEventListener('keydown', selectAll);
+  }, []);
+  return <main className="reports-page catalog-page" ref={pageRef}>
+    {marquee && <div className="catalog-marquee" style={marquee} />}
     <header className="reports-heading"><h2>{t('数据目录')}</h2></header>
     <form className="catalog-search" role="search" onSubmit={event => { event.preventDefault(); update({ q }); }}>
       <div className="toolbar-row catalog-search-row">
@@ -232,13 +297,14 @@ export function CatalogPage() {
       </div>
     </form>
     <div className="catalog-scroll" ref={scroll}>
-      {scope && !pending ? <CatalogResults key={`${path}:${version}`} path={path} expanded={current.expanded} displayVersion={displayVersion}
-        root={scroll} order={quick.order} moveToTop={moveToTop} sampleVersions={sampleVersions}
-        hidden={quick.hidden} showHidden={showHidden} toggleHidden={toggleHidden}
-        bottom={quick.bottom} toggleBottom={toggleBottom} highlight={highlight}
+      {scope && !pending && loadedQuick ? <CatalogResults key={`${path}:${version}`} path={path} expanded={current.expanded} displayVersion={displayVersion}
+        root={scroll} order={quick.order} moveToTop={moveToTop} sampleVersions={sampleVersions} selection={selection} loadAll={!!preset}
+        hidden={quick.hidden} showHidden={showHidden} setHidden={setHidden}
+        hiddenColumns={quick.hiddenColumns} toggleHiddenColumn={toggleHiddenColumn}
+        bottom={quick.bottom} setBottom={setBottom} highlight={highlight}
         saveOrder={(keys, group) => saveQuick({ ...quick, [group]: keys })} />
         : <table className="reports-table catalog-table"><CatalogHead objects /><tbody>
-          <TableState columns={5} loading={pending || status.loading} error={scope ? undefined : status.error} empty />
+          <TableState columns={5} loading={pending || status.loading || !loadedQuick} error={quickError ?? (scope ? undefined : status.error)} empty />
         </tbody></table>}
     </div>
     {name !== undefined && <Modal title={t('保存为快筛')} onClose={() => setName(undefined)}
@@ -282,11 +348,15 @@ function CatalogHead({ objects, fields, nested, sampleAction }: { objects?: bool
   </thead>;
 }
 
-function CatalogResults({ path, expanded, root, order, moveToTop, hidden, showHidden, toggleHidden, bottom, toggleBottom, saveOrder, highlight, sampleVersions, displayVersion }: {
+function CatalogResults({ path, expanded, root, order, moveToTop, hidden, showHidden, setHidden, hiddenColumns, toggleHiddenColumn, bottom, setBottom, saveOrder, highlight, sampleVersions, displayVersion, selection, loadAll }: {
   path: string; expanded: boolean; root: React.RefObject<HTMLDivElement>; displayVersion: number;
-  order: string[]; moveToTop: (key: string) => void; saveOrder: (order: string[], group: OrderGroup) => boolean;
-  hidden: string[]; showHidden: boolean; toggleHidden: (key: string) => void;
-  bottom: string[]; toggleBottom: (key: string) => void;
+  order: string[]; moveToTop: (keys: string[]) => void; saveOrder: (order: string[], group: OrderGroup) => boolean;
+  hidden: string[]; showHidden: boolean; setHidden: (keys: string[], hide: boolean) => void;
+  hiddenColumns: string[]; toggleHiddenColumn: (key: string) => void;
+  bottom: string[]; setBottom: (keys: string[], on: boolean) => void;
+  selection: string[];
+  /** Load every matching object at once (quick filter active) instead of page by page. */
+  loadAll: boolean;
   highlight?: RegExp;
   sampleVersions: Record<string, number>;
 }) {
@@ -308,7 +378,26 @@ function CatalogResults({ path, expanded, root, order, moveToTop, hidden, showHi
   const dragging = useRef<string>();
   const [drop, setDrop] = useState<{ key: string; after: boolean }>();
   const hiddenKeys = new Set(hidden);
+  const hiddenColumnKeys = useMemo(() => new Set(hiddenColumns), [hiddenColumns]);
   const bottomKeys = new Set(bottom);
+  const visibleColumn = (column: ColumnRow) => !column.is_deleted && (showHidden || !hiddenColumnKeys.has(column.key));
+  // A row action on a box-selected row applies to the whole selection, in list order.
+  const batchKeys = new Set(selection.length > 1 ? selection : []);
+  const targets = (row: ObjectRow) => batchKeys.has(row.key) ? rows.filter(item => batchKeys.has(item.key)) : [row];
+  const copyNames = async (list: ObjectRow[]) => {
+    try {
+      await navigator.clipboard.writeText(list.map(item => item.name).join('\n'));
+      toast(list.length > 1 ? t('已复制 {0} 个表名', list.length) : t('已复制'));
+      for (const item of list) recordUsage(item.key);
+    } catch { toast(t('复制失败')); }
+  };
+  const copyStructures = async (list: ObjectRow[]) => {
+    try {
+      await copyText(Promise.all(list.map(item => structureOf(item, visibleColumn))).then(tables => tables.join('\n\n')));
+      toast(list.length > 1 ? t('已复制 {0} 个表结构', list.length) : t('已复制'));
+      for (const item of list) recordUsage(item.key);
+    } catch { toast(t('复制失败')); }
+  };
   const groupFor = (key: string): OrderGroup => bottomKeys.has(key) ? 'bottom' : 'order';
   const finishDrag = () => { dragging.current = undefined; setDrop(undefined); };
   const move = (source: number, target: number) => {
@@ -334,12 +423,25 @@ function CatalogResults({ path, expanded, root, order, moveToTop, hidden, showHi
     let live = true;
     const replace = loadedDisplay.current !== displayKey;
     const load = (index: number) => loadCatalogPage(path, index, order, showHidden ? [] : hidden, bottom);
+    // A quick filter loads its whole result at once; otherwise pages load as the list scrolls.
+    const everything = async () => {
+      const first = await load(0);
+      return [first, ...await Promise.all(Array.from({ length: Math.ceil(first.total / 10) - 1 }, (_, index) => load(index + 1)))];
+    };
     if (replace) {
       setLoading(true);
       setError('');
     }
-    Promise.all(replace ? Array.from({ length: page + 1 }, (_, index) => load(index)) : [load(page)]).then(pages => {
+    (loadAll ? everything() : Promise.all(replace ? Array.from({ length: page + 1 }, (_, index) => load(index)) : [load(page)])).then(pages => {
       if (!live) return;
+      if (loadAll) {
+        loadedDisplay.current = displayKey;
+        if (replace) scrollTop.current = root.current?.scrollTop;
+        setRows(pages.flatMap(data => data.rows).filter((row, index, all) => all.findIndex(item => item.key === row.key) === index));
+        setHasMore(false);
+        setLoading(false);
+        return;
+      }
       if (replace) {
         loadedDisplay.current = displayKey;
         scrollTop.current = root.current?.scrollTop;
@@ -359,7 +461,7 @@ function CatalogResults({ path, expanded, root, order, moveToTop, hidden, showHi
     });
     return () => { live = false; };
     // Moves only affect loaded rows. The next page reads the latest order.
-  }, [path, page, retry, displayKey]);
+  }, [path, page, retry, displayKey, loadAll]);
   useLayoutEffect(() => {
     const viewport = root.current;
     const table = viewport?.querySelector('.catalog-table');
@@ -459,11 +561,17 @@ function CatalogResults({ path, expanded, root, order, moveToTop, hidden, showHi
       }}>
         <TableState columns={showFields ? 6 : 5} loading={loading} error={error || undefined} empty={!rows.length} />
         {rows.map((row, index) => <CatalogObject key={row.key} row={row} showFields={showFields} expanded={expandedRows[row.key] ?? expanded} openRules={setRuleTarget} version={ruleVersions[row.key] ?? 0} batchSampleVersion={sampleVersions[row.key] ?? 0}
-            onToggle={() => setExpandedRows(current => ({ ...current, [row.key]: !(current[row.key] ?? expanded) }))}
+            onToggle={() => {
+              if (!(expandedRows[row.key] ?? expanded)) recordUsage(row.key);
+              setExpandedRows(current => ({ ...current, [row.key]: !(current[row.key] ?? expanded) }));
+            }}
             highlight={highlight}
-            onTop={() => moveToTop(row.key)}
-            hidden={hiddenKeys.has(row.key)} onHide={() => toggleHidden(row.key)}
-            bottom={bottomKeys.has(row.key)} onBottom={() => toggleBottom(row.key)}
+            batch={batchKeys.has(row.key) ? batchKeys.size : 0}
+            onTop={() => moveToTop(targets(row).map(item => item.key))}
+            hidden={hiddenKeys.has(row.key)} onHide={() => setHidden(targets(row).map(item => item.key), !hiddenKeys.has(row.key))}
+            hiddenColumns={hiddenColumnKeys} showHidden={showHidden} toggleHiddenColumn={toggleHiddenColumn}
+            bottom={bottomKeys.has(row.key)} onBottom={() => setBottom(targets(row).map(item => item.key), !bottomKeys.has(row.key))}
+            onCopyName={() => copyNames(targets(row))} onCopyStructure={() => copyStructures(targets(row))}
             dropSide={drop?.key === row.key ? drop.after ? 'after' : 'before' : undefined}
             orderHandle={<button type="button" className="catalog-grip" draggable
               title={t('拖拽调整顺序，也可用方向键移动')} aria-label={t('调整对象顺序') + ' · ' + row.name} aria-keyshortcuts="ArrowUp ArrowDown"
@@ -488,45 +596,178 @@ function CatalogResults({ path, expanded, root, order, moveToTop, hidden, showHi
 
 type RuleTarget = { objectKey: string; key: string; name: string };
 type Rule = { id: number; target_key: string; kind: string; value?: string; condition?: string; note?: string };
-type CatalogDetail = { columns: ColumnRow[]; rules: Rule[] };
+type CatalogDetail = { columns: ColumnRow[]; rules: Rule[]; object?: { comment: string | null }; biz?: { description: string | null } | null };
+
+/** Writes text that is still loading; ClipboardItem keeps the user gesture while the text loads. Rejects without writing when `text` rejects. */
+async function copyText(text: Promise<string>) {
+  if (typeof ClipboardItem !== 'undefined' && navigator.clipboard.write) {
+    const blob = text.then(value => new Blob([value], { type: 'text/plain' }));
+    await Promise.all([blob, navigator.clipboard.write([new ClipboardItem({ 'text/plain': blob })])]);
+  } else {
+    await navigator.clipboard.writeText(await text);
+  }
+}
+
+/**
+ * Counts a use (expand, copy name, copy structure); the server lists frequently used objects first.
+ * The list is not re-sorted at once, so the row stays under the pointer; the order applies on the next load.
+ */
+const recordUsage = (key: string) => { post('/api/usage', { key }).catch(() => undefined); };
+
+/** Table structure text of one object: name and comment, field header, visible fields. */
+const structureOf = (row: { key: string; name: string }, visible: (column: ColumnRow) => boolean) =>
+  api<CatalogDetail>('/api/object?key=' + encodeURIComponent(row.key), { cache: 'no-store' }).then(data =>
+    tableStructureTsv(row.name, data.biz?.description ?? data.object?.comment ?? '', [t('字段名'), t('字段类型'), t('注释'), t('示例值'), t('注意事项')],
+      data.columns.filter(visible).map(column => ({
+        ...column,
+        // Same text as the 注意事项 column, on one line so each field stays one spreadsheet row.
+        field_notes: fieldNotes(data.rules.filter(rule => rule.target_key === column.key), ruleNames(), column.notes).replaceAll('\n', '；'),
+      }))));
+
+/** One copied line per object: name, tab, type, so it pastes into two spreadsheet columns. */
+const nameLine = (name: string, kind: string) => name + '\t' + kind;
+
+type Box = { left: number; top: number; width: number; height: number };
+
+/** Marks cells as selected (box or Ctrl+A); cleared on the next press anywhere. */
+const clearMarks = (root: Element) => { for (const cell of root.querySelectorAll('[data-marquee]')) cell.removeAttribute('data-marquee'); };
+
+/**
+ * Pressing in empty space left of or above the list and dragging draws a selection box. It selects the object rows and
+ * the columns it covers; on release those cells are copied, tab-separated, one row per line. The list scrolls near its edges.
+ */
+function useMarqueeCopy(page: React.RefObject<HTMLElement>, scroll: React.RefObject<HTMLDivElement>, onSelect: (keys: string[]) => void) {
+  const [box, setBox] = useState<Box>();
+  useEffect(() => {
+    const main = page.current;
+    const viewport = scroll.current;
+    if (!main || !viewport) return;
+    let drag: { x: number; y: number; scrollTop: number; clientX: number; clientY: number; moved: boolean } | undefined;
+    let frame = 0;
+    const table = () => viewport.querySelector<HTMLTableElement>('.catalog-table');
+    const rows = () => [...viewport.querySelectorAll<HTMLTableRowElement>('.catalog-table>tbody>tr[data-object-key]')];
+    const update = () => {
+      if (!drag) return;
+      // The start point moves with the list, so the box keeps covering rows that scrolled away.
+      const startY = drag.y - (viewport.scrollTop - drag.scrollTop);
+      drag.moved ||= Math.abs(drag.clientX - drag.x) > 4 || Math.abs(drag.clientY - startY) > 4;
+      if (!drag.moved) return;
+      const left = Math.min(drag.x, drag.clientX), right = Math.max(drag.x, drag.clientX);
+      const top = Math.min(startY, drag.clientY), bottom = Math.max(startY, drag.clientY);
+      // Columns follow the header cells the box spans horizontally.
+      const columns = [...table()?.tHead?.rows[0]?.cells ?? []].map(cell => {
+        const bounds = cell.getBoundingClientRect();
+        const covered = bounds.right > left && bounds.left < right;
+        cell.toggleAttribute('data-marquee', covered);
+        return covered;
+      });
+      for (const row of rows()) {
+        const bounds = row.getBoundingClientRect();
+        const inside = bounds.bottom > top && bounds.top < bottom;
+        [...row.cells].forEach((cell, index) => cell.toggleAttribute('data-marquee', inside && !!columns[index]));
+      }
+      const area = main.getBoundingClientRect();
+      const shownTop = Math.max(top, area.top);
+      setBox({ left, top: shownTop, width: right - left, height: Math.max(0, Math.min(bottom, area.bottom) - shownTop) });
+    };
+    const autoScroll = () => {
+      if (!drag) return;
+      const bounds = viewport.getBoundingClientRect();
+      const step = drag.clientY < bounds.top + 24 ? -12 : drag.clientY > bounds.bottom - 24 ? 12 : 0;
+      if (drag.moved && step) viewport.scrollTop += step;
+      frame = requestAnimationFrame(autoScroll);
+    };
+    const end = () => {
+      cancelAnimationFrame(frame);
+      drag = undefined;
+      setBox(undefined);
+    };
+    const down = (event: PointerEvent) => {
+      if (event.button !== 0) return;
+      const target = event.target;
+      // A row action of a selected row works on the selection, so the selection stays.
+      if (target instanceof Element && target.closest('tr[data-batch] .catalog-row-action')) return;
+      clearMarks(viewport);
+      onSelect([]);
+      const list = table()?.getBoundingClientRect();
+      if (!list || !(target instanceof Element) || !main.contains(target) || target.closest('table,dialog,button,a,input,textarea,select,label')) return;
+      // Only from left of the list or above its visible top (the table's own top scrolls out of view).
+      if (event.clientX >= list.left && event.clientY >= Math.max(list.top, viewport.getBoundingClientRect().top)) return;
+      event.preventDefault();
+      drag = { x: event.clientX, y: event.clientY, scrollTop: viewport.scrollTop, clientX: event.clientX, clientY: event.clientY, moved: false };
+      frame = requestAnimationFrame(autoScroll);
+    };
+    const move = (event: PointerEvent) => {
+      if (!drag) return;
+      drag.clientX = event.clientX;
+      drag.clientY = event.clientY;
+      update();
+    };
+    const up = () => {
+      if (!drag) return;
+      const moved = drag.moved;
+      end();
+      if (!moved) return;
+      const selected = rows().filter(row => [...row.cells].some(cell => cell.hasAttribute('data-marquee')));
+      const lines = selected.map(row => [...row.cells].filter(cell => cell.hasAttribute('data-marquee')))
+        .map(cells => cells.map(cell => cell.dataset.copy ?? cell.innerText.trim()).join('\t'));
+      if (!lines.length) return;
+      if (selected.length > 1) onSelect(selected.map(row => row.dataset.objectKey!));
+      navigator.clipboard.writeText(lines.join('\n')).then(() => toast(t('已复制 {0} 行', lines.length)), () => toast(t('复制失败')));
+    };
+    const cancel = () => { if (drag) { end(); clearMarks(viewport); } };
+    document.addEventListener('pointerdown', down);
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', up);
+    window.addEventListener('pointercancel', cancel);
+    window.addEventListener('blur', cancel);
+    viewport.addEventListener('scroll', update, { passive: true });
+    return () => {
+      cancel();
+      document.removeEventListener('pointerdown', down);
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', up);
+      window.removeEventListener('pointercancel', cancel);
+      window.removeEventListener('blur', cancel);
+      viewport.removeEventListener('scroll', update);
+    };
+  }, [page, scroll]);
+  return box;
+}
 
 function marked(text: string, pattern?: RegExp) {
   return pattern ? text.split(pattern).map((part, index) => index % 2 ? <mark className="catalog-match" key={index}>{part}</mark> : part) : text;
 }
 
-function CatalogObject({ row, showFields, expanded, openRules, version, batchSampleVersion, onToggle, orderHandle, dropSide, onTop, hidden, onHide, bottom, onBottom, highlight }: {
+function CatalogObject({ row, showFields, expanded, openRules, version, batchSampleVersion, onToggle, orderHandle, dropSide, onTop, hidden, onHide, hiddenColumns, showHidden, toggleHiddenColumn, bottom, onBottom, onCopyName, onCopyStructure, batch, highlight }: {
   row: ObjectRow; showFields: boolean; expanded: boolean;
   openRules: (target: RuleTarget) => void; version: number; batchSampleVersion: number; onToggle: () => void;
   orderHandle: React.ReactNode; dropSide?: 'before' | 'after';
   onTop: () => void;
   hidden: boolean; onHide: () => void;
+  hiddenColumns: Set<string>; showHidden: boolean; toggleHiddenColumn: (key: string) => void;
   bottom: boolean; onBottom: () => void;
+  onCopyName: () => void; onCopyStructure: () => void;
+  /** Size of the box selection this row belongs to (0 when not selected); its actions then apply to all. */
+  batch: number;
   highlight?: RegExp;
 }) {
   const [reading, setReading] = useState(false);
   const [sampleVersion, setSampleVersion] = useState(0);
   const detailPath = '/api/object?key=' + encodeURIComponent(row.key);
   const detail = useApi<CatalogDetail>(expanded ? detailPath : null, version + sampleVersion + batchSampleVersion);
-  const columns = detail.data?.columns.filter(column => !column.is_deleted) || [];
+  // Hidden fields are left out of the list and the copied structure unless 显示隐藏项 is on.
+  const visible = (column: ColumnRow) => !column.is_deleted && (showHidden || !hiddenColumns.has(column.key));
+  const columns = detail.data?.columns.filter(visible) || [];
   const count = row.props?.rows ?? row.props?.rows_estimate;
   const shortCount = typeof count === 'number' && count >= 999950 ? (count / 1000000).toFixed(1) + 'M'
     : typeof count === 'number' && count >= 1000 ? (count / 1000).toFixed(1) + 'K' : number(count);
-  const topLabel = t('移到顶部');
-  const hideLabel = t(hidden ? '取消隐藏' : '隐藏');
-  const bottomLabel = t(bottom ? '取消置底' : '移到底部');
-  const copyStructure = async () => {
-    try {
-      const text = api<CatalogDetail>(detailPath, { cache: 'no-store' }).then(data =>
-        tableStructureTsv(row.name, [t('字段名'), t('字段类型'), t('示例值')], data.columns));
-      if (typeof ClipboardItem !== 'undefined' && navigator.clipboard.write) {
-        const blob = text.then(value => new Blob([value], { type: 'text/plain' }));
-        await Promise.all([blob, navigator.clipboard.write([new ClipboardItem({ 'text/plain': blob })])]);
-      } else {
-        await navigator.clipboard.writeText(await text);
-      }
-      toast(t('已复制'));
-    } catch { toast(t('复制失败')); }
-  };
+  const scope = (text: string) => batch ? text + ' · ' + t('已选 {0} 个表', batch) : text;
+  const topLabel = scope(t('移到顶部'));
+  const hideLabel = scope(t(hidden ? '取消隐藏' : '隐藏'));
+  const bottomLabel = scope(t(bottom ? '取消置底' : '移到底部'));
+  const copyNameLabel = scope(t('复制表名'));
+  const copyStructureLabel = scope(t('复制表结构'));
   const readSamples = async () => {
     setReading(true);
     try {
@@ -537,10 +778,10 @@ function CatalogObject({ row, showFields, expanded, openRules, version, batchSam
     finally { setReading(false); }
   };
   return <>
-    <tr data-object-key={row.key} data-drop-side={dropSide} className={[row.is_deleted ? 'row-deleted' : '', hidden ? 'catalog-hidden' : ''].join(' ')} onClick={event => {
+    <tr data-object-key={row.key} data-drop-side={dropSide} data-batch={batch ? '' : undefined} className={[row.is_deleted ? 'row-deleted' : '', hidden ? 'catalog-hidden' : ''].join(' ')} onClick={event => {
       if (event.target instanceof Element && !event.target.closest('button,a,input,textarea,select')) onToggle();
     }}>
-      <td title={row.cn_name ? row.name + ' · ' + row.cn_name : row.name}>
+      <td title={row.cn_name ? row.name + ' · ' + row.cn_name : row.name} data-copy={row.name} data-column="name">
         <div className="catalog-object-name">
           {orderHandle}
           <button className="catalog-disclosure" aria-expanded={expanded} aria-label={t(expanded ? '收起字段' : '展开字段') + ' · ' + row.name} onClick={onToggle}>{expanded ? '▾' : '▸'}</button>
@@ -557,20 +798,18 @@ function CatalogObject({ row, showFields, expanded, openRules, version, batchSam
           <button type="button" className="catalog-row-action catalog-bottom icon-button" title={bottomLabel} aria-label={bottomLabel + ' · ' + row.name} onClick={onBottom}>
             <Icon name={bottom ? 'bottom-off' : 'bottom'} />
           </button>
-          <button type="button" className="catalog-row-action icon-button" title={t('复制表名')} aria-label={t('复制表名') + ' · ' + row.name} onClick={async () => {
-            try { await navigator.clipboard.writeText(row.name); toast(t('已复制')); }
-            catch { toast(t('复制失败')); }
-          }}><Icon name="copy" /></button>
-          <button type="button" className="catalog-row-action icon-button" title={t('复制表结构')} aria-label={t('复制表结构') + ' · ' + row.name} onClick={copyStructure}>
+          <button type="button" className="catalog-row-action icon-button" title={copyNameLabel} aria-label={copyNameLabel + ' · ' + row.name} onClick={onCopyName}><Icon name="copy" /></button>
+          <button type="button" className="catalog-row-action icon-button" title={copyStructureLabel} aria-label={copyStructureLabel + ' · ' + row.name} onClick={onCopyStructure}>
             <Icon name="table" />
           </button>
         </div>
         {row.cn_name && <small className="catalog-cn muted">{row.cn_name}</small>}
       </td>
-      {showFields && <td title={row.fields ?? ''}>{row.fields && marked(row.fields, highlight)}</td>}
-      <td>{label(row.kind)}</td>
-      <EditableCell rowKey={row.key} field="description" value={row.description} fallback={row.comment} labelText={t('注释')} />
-      <td title={number(count)}>{shortCount}</td><td>{bytes(row.props?.size_bytes)}</td>
+      {showFields && <td title={row.fields ?? ''} data-copy={row.fields ?? ''}>{row.fields && marked(row.fields, highlight)}</td>}
+      <td data-copy={label(row.kind)} data-column="kind">{label(row.kind)}</td>
+      <EditableCell rowKey={row.key} field="description" value={row.description} fallback={row.comment} labelText={t('注释')} usageKey={row.key} />
+      <td title={number(count)} data-copy={typeof count === 'number' ? String(count) : ''}>{shortCount}</td>
+      <td data-copy={typeof row.props?.size_bytes === 'number' ? bytes(row.props.size_bytes) : ''}>{bytes(row.props?.size_bytes)}</td>
     </tr>
     {expanded && <tr className="catalog-expanded-row"><td className="catalog-expanded" colSpan={showFields ? 6 : 5}>
       <table className="reports-table catalog-fields catalog-nested" aria-label={t('字段') + ' · ' + row.name}>
@@ -579,7 +818,8 @@ function CatalogObject({ row, showFields, expanded, openRules, version, batchSam
         </button>} />
         <tbody>
           <TableState columns={6} loading={detail.loading} error={detail.error} empty={!columns.length} />
-          {columns.map(column => <CatalogColumn key={column.key} row={column} parent={row.key} nested highlight={highlight} sampleVersion={sampleVersion + batchSampleVersion} openRules={openRules} rules={detail.data?.rules.filter(rule => rule.target_key === column.key)} />)}
+          {columns.map(column => <CatalogColumn key={column.key} row={column} parent={row.key} nested highlight={highlight} sampleVersion={sampleVersion + batchSampleVersion} openRules={openRules} rules={detail.data?.rules.filter(rule => rule.target_key === column.key)}
+            hidden={hiddenColumns.has(column.key)} onHide={() => toggleHiddenColumn(column.key)} />)}
         </tbody>
         <tfoot><tr><td colSpan={5}>{t('对象规则')}</td><RulesCell rules={detail.data?.rules.filter(rule => rule.target_key === row.key)} onClick={() => openRules({ objectKey: row.key, key: row.key, name: row.name })} /></tr></tfoot>
       </table>
@@ -587,15 +827,98 @@ function CatalogObject({ row, showFields, expanded, openRules, version, batchSam
   </>;
 }
 
-function CatalogColumn({ row, parent, nested, openRules, rules, highlight, sampleVersion }: { row: ColumnRow; parent: string; nested?: boolean; openRules: (target: RuleTarget) => void; rules?: Rule[]; highlight?: RegExp; sampleVersion?: number }) {
-  return <tr className={row.is_deleted ? 'row-deleted' : ''}>
+function CatalogColumn({ row, parent, nested, openRules, rules, highlight, sampleVersion, hidden, onHide }: { row: ColumnRow; parent: string; nested?: boolean; openRules: (target: RuleTarget) => void; rules?: Rule[]; highlight?: RegExp; sampleVersion?: number; hidden?: boolean; onHide?: () => void }) {
+  const hideLabel = t(hidden ? '取消隐藏' : '隐藏');
+  return <tr className={[row.is_deleted ? 'row-deleted' : '', hidden ? 'catalog-hidden' : ''].join(' ')}>
     {!nested && <td><button className="report-name" title={row.object_name} onClick={() => openObject(parent, 'columns')}>{row.object_name}</button></td>}
-    <td title={row.name}>{marked(row.name, highlight)}{row.is_deleted ? <span className="tag tag-danger">{t('已删除')}</span> : null}</td><td title={row.data_type}>{columnType(row.data_type, row.props)}</td>
-    <EditableCell rowKey={row.key} field="meaning" value={row.meaning} fallback={row.comment} labelText={t('注释')} />
+    <td title={row.name} data-copy={row.name}><div className="catalog-field-name">
+      <span className="catalog-field-label">{marked(row.name, highlight)}</span>{row.is_deleted ? <span className="tag tag-danger">{t('已删除')}</span> : null}
+      {onHide && <button type="button" className="catalog-field-action icon-button" title={hideLabel} aria-label={hideLabel + ' · ' + row.name} onClick={onHide}>
+        <Icon name={hidden ? 'view' : 'view-off'} />
+      </button>}
+    </div></td><td title={row.data_type}>{columnType(row.data_type, row.props)}</td>
+    <EditableCell rowKey={row.key} field="meaning" value={row.meaning} fallback={row.comment} labelText={t('注释')} usageKey={parent} />
     <EditableCell key={sampleVersion} rowKey={row.key} field="sample" value={row.sample} labelText={t('示例值')} />
-    <EditableCell rowKey={row.key} field="notes" value={row.notes} labelText={t('注意事项')} />
-    <RulesCell rules={rules} onClick={() => openRules({ objectKey: parent, key: row.key, name: row.name })} />
+    <FieldNotesCell rules={rules ?? []} notes={row.notes} />
+    <td><button className="report-name" onClick={() => openRules({ objectKey: parent, key: row.key, name: row.name })} aria-label={t('编辑规则') + ' · ' + row.name}>{t('编辑规则')}</button></td>
   </tr>;
+}
+
+const ruleNames = () => ({ valid: t('枚举值'), invalid: t('过滤值'), filter: t('限定条件') });
+
+/** 注意事项 of a field: read-only, generated from its rules. */
+function FieldNotesCell({ rules, notes }: { rules: Rule[]; notes?: string | null }) {
+  const text = fieldNotes(rules, ruleNames(), notes);
+  const line = text.replaceAll('\n', '；');
+  return <td title={text} data-copy={line}>{line}</td>;
+}
+
+/**
+ * Field rules in three kinds: 枚举值 (valid) and 过滤值 (invalid, excluded in the standard query) take pasted
+ * values, one per line, saved as one rule each; 限定条件 (filter) is an SQL condition.
+ */
+function FieldRuleEditor({ target, rules, onChanged, onAdded }: { target: string; rules: Rule[]; onChanged: () => void; onAdded?: () => void }) {
+  const [items, setItems] = useState(rules);
+  const [kind, setKind] = useState<'valid' | 'invalid' | 'filter'>();
+  const [text, setText] = useState('');
+  const [saving, setSaving] = useState(false);
+  const names = ruleNames();
+  const kindName = (value: string) => names[value as keyof typeof names] ?? label(value);
+  const values = kind === 'filter' ? [text.trim()].filter(Boolean) : ruleValues(text);
+  const existing = new Set(items.filter(rule => rule.kind === kind).map(rule => (kind === 'filter' ? rule.condition : rule.value) ?? ''));
+  const fresh = values.filter(value => !existing.has(value));
+  const save = async () => {
+    if (!kind || !fresh.length) return;
+    setSaving(true);
+    let added = 0;
+    try {
+      for (const value of fresh) {
+        const rule = { target_key: target, kind, ...(kind === 'filter' ? { condition: value } : { value }) };
+        const { id } = await post<{ id: number }>('/api/m/rule', rule, 'PUT');
+        setItems(current => [...current, { ...rule, id }]);
+        added++;
+      }
+      toast(t('已添加 {0} 条', added));
+      setKind(undefined);
+      setText('');
+    } catch (error) { toast((error as Error).message); }
+    finally { setSaving(false); if (added) { onChanged(); onAdded?.(); } }
+  };
+  const remove = async (id: number) => {
+    setSaving(true);
+    try { await del('/api/m/rule/' + id); setItems(current => current.filter(rule => rule.id !== id)); onChanged(); }
+    catch (error) { toast((error as Error).message); }
+    finally { setSaving(false); }
+  };
+  return <>
+    <table className="reports-table rule-table">
+      <thead><tr><th>{t('规则类型')}</th><th>{t('内容')}</th><th>{t('操作')}</th></tr></thead>
+      <tbody>
+        <TableState columns={3} loading={false} empty={!items.length} />
+        {items.map(rule => { const content = rule.kind === 'filter' ? rule.condition : rule.value || rule.condition || rule.note;
+          return <tr key={rule.id}><td>{kindName(rule.kind)}</td>
+            <td title={content ?? ''}>{rule.kind === 'filter' ? <code>{content}</code> : content}</td>
+            <td><button disabled={saving} className="report-delete" onClick={() => remove(rule.id)}>{t('删除')}</button></td></tr>; })}
+      </tbody>
+    </table>
+    <div className="rule-add">
+      <span>{t('添加')}：</span>
+      <div className="segmented" role="group" aria-label={t('规则类型')}>
+        {(['valid', 'invalid', 'filter'] as const).map(value => <button key={value} type="button" disabled={saving} aria-pressed={kind === value}
+          onClick={() => { setKind(kind === value ? undefined : value); setText(''); }}>{names[value]}</button>)}
+      </div>
+    </div>
+    {kind && <form className="rule-add-form" onSubmit={event => { event.preventDefault(); void save(); }}>
+      {kind === 'filter'
+        ? <input autoFocus disabled={saving} value={text} placeholder={t('SQL 条件，如 is_test = 0')} aria-label={names.filter} onChange={event => setText(event.target.value)} />
+        : <textarea autoFocus disabled={saving} rows={6} value={text} placeholder={t('每行一个值，可直接粘贴多行')} aria-label={names[kind]} onChange={event => setText(event.target.value)} />}
+      <div className="report-actions">
+        {kind !== 'filter' && <span className="source-hint">{values.length > fresh.length ? t('{0} 个值，其中 {1} 个已存在', values.length, values.length - fresh.length) : t('{0} 个值', values.length)}</span>}
+        <button type="button" disabled={saving} onClick={() => { setKind(undefined); setText(''); }}>{t('取消')}</button>
+        <button type="submit" className="primary" disabled={saving || !fresh.length}>{saving ? t('保存中…') : t('添加')}</button>
+      </div>
+    </form>}
+  </>;
 }
 
 function RulesCell({ rules, onClick }: { rules?: Rule[]; onClick: () => void }) {
@@ -608,11 +931,14 @@ function CatalogRules({ target, onClose, onChanged }: { target: RuleTarget; onCl
   return <Modal wide title={target.name + ' · ' + t('规则')} onClose={onClose} actions={<button onClick={onClose}>{t('关闭')}</button>}>
     {detail.error && <p role="alert" className="source-error">{detail.error}</p>}
     {detail.loading && <p className="source-hint">{t('加载中…')}</p>}
-    {detail.data && <RuleEditor target={target.key} rules={detail.data.rules.filter(rule => rule.target_key === target.key)} kinds={target.objectKey === target.key ? ['filter', 'note'] : ['valid', 'invalid', 'filter', 'note']} onChanged={onChanged} />}
+    {detail.data && (target.objectKey === target.key
+      ? <RuleEditor target={target.key} rules={detail.data.rules.filter(rule => rule.target_key === target.key)} kinds={['filter', 'note']} onChanged={onChanged} onAdded={() => recordUsage(target.objectKey)} />
+      : <FieldRuleEditor target={target.key} rules={detail.data.rules.filter(rule => rule.target_key === target.key)} onChanged={onChanged} onAdded={() => recordUsage(target.objectKey)} />)}
   </Modal>;
 }
 
-function EditableCell({ rowKey, field, value, fallback, labelText }: { rowKey: string; field: 'description' | 'meaning' | 'sample' | 'notes'; value?: string | null; fallback?: string | null; labelText: string }) {
+/** `usageKey`: the object whose use count goes up when this cell is saved (table and field comments). */
+function EditableCell({ rowKey, field, value, fallback, labelText, usageKey }: { rowKey: string; field: 'description' | 'meaning' | 'sample' | 'notes'; value?: string | null; fallback?: string | null; labelText: string; usageKey?: string }) {
   const objectComment = field === 'description';
   const [savedValue, setSavedValue] = useState<string | null>();
   const [draft, setDraft] = useState<string>();
@@ -641,6 +967,7 @@ function EditableCell({ rowKey, field, value, fallback, labelText }: { rowKey: s
       setSavedValue(stored);
       close();
       toast(t('已保存'));
+      if (usageKey) recordUsage(usageKey);
     } catch (error) { toast((error as Error).message); }
     finally { setBusy(false); }
   };
@@ -659,7 +986,7 @@ function EditableCell({ rowKey, field, value, fallback, labelText }: { rowKey: s
     element.addEventListener('beforeinput', onLineBreak);
     return () => element.removeEventListener('beforeinput', onLineBreak);
   }, [editing]);
-  return <td className={objectComment ? 'catalog-edit catalog-object-comment' : 'catalog-edit'} title={display}
+  return <td className={objectComment ? 'catalog-edit catalog-object-comment' : 'catalog-edit'} title={display} data-copy={display}
     onDoubleClick={objectComment ? undefined : beginEdit}>
     {draft === undefined ? <button ref={button} className={manual == null && fallback ? 'inherited' : ''} aria-label={t('编辑{0}', labelText) + (display ? ' · ' + display : '')} onDoubleClick={objectComment ? beginEdit : undefined} onClick={event => { if (event.detail === 0) setDraft(display); }}>{display || '—'}</button>
       : <textarea ref={area} autoFocus rows={2} aria-label={labelText} value={draft} readOnly={busy} onChange={event => setDraft(event.target.value)}

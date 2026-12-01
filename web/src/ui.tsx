@@ -40,12 +40,16 @@ export function Field({ label: text, children, wide }: { label: string; children
 }
 
 export type GraphNode = { key: string; name: string; depth: number; kind?: string; layer?: string | null; deleted?: boolean; external?: boolean; cn_name?: string | null; scope?: string };
-export type GraphEdge = { from: string; to: string; label?: string };
+/** `sources` is the comma-separated list of lineage sources; edges from "manual" are drawn dashed. */
+export type GraphEdge = { from: string; to: string; label?: string; sources?: string };
 
 const W = 210, H = 44, GAP_X = 70, GAP_Y = 14;
 
-/** Layered left-to-right graph: columns by depth, curved edges, click a node to open it. */
-export function Graph({ nodes, edges, center, onOpen }: { nodes: GraphNode[]; edges: GraphEdge[]; center?: string; onOpen?: (node: GraphNode) => void }) {
+/**
+ * Layered left-to-right graph: columns by depth, curved edges, click a node to open it.
+ * With `onSelect`, a click selects the node and a double click (or Enter) opens it.
+ */
+export function Graph({ nodes, edges, center, onOpen, selected, onSelect }: { nodes: GraphNode[]; edges: GraphEdge[]; center?: string; onOpen?: (node: GraphNode) => void; selected?: string; onSelect?: (node: GraphNode) => void }) {
   if (!nodes.length) return <p className="reports-empty graph-empty">{t('暂无数据')}</p>;
   const depths = [...new Set(nodes.map(n => n.depth))].sort((a, b) => a - b);
   const columns = depths.map(d => nodes.filter(n => n.depth === d).sort((a, b) => a.name.localeCompare(b.name)));
@@ -67,12 +71,15 @@ export function Graph({ nodes, edges, center, onOpen }: { nodes: GraphNode[]; ed
         const [x1, y1, x2, y2] = forward ? [a.x + W, a.y + H / 2, b.x, b.y + H / 2] : a.x === b.x ? [a.x + W, a.y + H / 2, b.x + W, b.y + H / 2] : [a.x, a.y + H / 2, b.x + W, b.y + H / 2];
         const bend = a.x === b.x ? 60 : (x2 - x1) / 2;
         const path = `M${x1} ${y1} C${x1 + bend} ${y1} ${x2 - (a.x === b.x ? -60 : bend)} ${y2} ${x2} ${y2}`;
-        return <g key={i}><path d={path} className="graph-edge" markerEnd="url(#arrow)" />{edge.label && <text x={(x1 + x2) / 2} y={(y1 + y2) / 2 - 4} className="graph-edge-label">{edge.label}</text>}</g>;
+        const manual = edge.sources?.split(',').every(source => source === 'manual');
+        return <g key={i}><path d={path} className={manual ? 'graph-edge graph-edge-manual' : 'graph-edge'} markerEnd="url(#arrow)">{manual && <title>{t('手工添加的血缘')}</title>}</path>{edge.label && <text x={(x1 + x2) / 2} y={(y1 + y2) / 2 - 4} className="graph-edge-label">{edge.label}</text>}</g>;
       })}
       {nodes.map(node => {
         const p = position.get(node.key)!;
-        const cls = ['graph-node', node.key === center && 'graph-center', node.deleted && 'graph-deleted', node.external && 'graph-external', onOpen && 'graph-clickable'].filter(Boolean).join(' ');
-        return <g key={node.key} className={cls} transform={`translate(${p.x},${p.y})`} onClick={() => onOpen?.(node)} tabIndex={onOpen ? 0 : undefined} onKeyDown={event => event.key === 'Enter' && onOpen?.(node)}>
+        const cls = ['graph-node', node.key === center && 'graph-center', node.key === selected && 'graph-selected', node.deleted && 'graph-deleted', node.external && 'graph-external', (onOpen || onSelect) && 'graph-clickable'].filter(Boolean).join(' ');
+        return <g key={node.key} className={cls} transform={`translate(${p.x},${p.y})`} onClick={() => onSelect ? onSelect(node) : onOpen?.(node)}
+          onDoubleClick={() => onSelect && onOpen?.(node)} tabIndex={onOpen || onSelect ? 0 : undefined} aria-pressed={onSelect ? node.key === selected : undefined}
+          onKeyDown={event => { if (event.key === 'Enter') onOpen?.(node); else if (event.key === ' ' && onSelect) { event.preventDefault(); onSelect(node); } }}>
           <title>{node.key}{node.cn_name ? `\n${node.cn_name}` : ''}</title>
           <rect width={W} height={H} rx={7} />
           <text x={10} y={18} className="graph-name">{node.name.length > 30 ? node.name.slice(0, 29) + '…' : node.name}</text>

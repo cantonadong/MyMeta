@@ -1,4 +1,4 @@
-use std::{ptr::{null, null_mut}, sync::{Arc, OnceLock}};
+use std::{ptr::{null, null_mut}, sync::{Arc, OnceLock, atomic::{AtomicU8, Ordering}}};
 use crate::AppState;
 use windows_sys::Win32::{
     Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM},
@@ -7,7 +7,7 @@ use windows_sys::Win32::{
         Shell::{NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW, ShellExecuteW},
         WindowsAndMessaging::{
             AppendMenuW, ChangeWindowMessageFilterEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-            DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, LoadIconW, MF_STRING, MSG, MSGFLT_ALLOW,
+            DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, LoadIconW, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, MSGFLT_ALLOW,
             MessageBoxW, IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO,
             PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SW_SHOWNORMAL,
             SetForegroundWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_APP, WM_DESTROY,
@@ -18,7 +18,16 @@ use windows_sys::Win32::{
 use windows_sys::w;
 
 const TRAY_EVENT: u32 = WM_APP + 1;
-pub enum Action { Restart, Close }
+pub enum Action { Start, Stop, Restart, Close }
+#[derive(Clone, Copy, PartialEq)]
+pub enum Status { Running = 0, Stopped = 1, StartFailed = 2 }
+static STATUS: AtomicU8 = AtomicU8::new(Status::Running as u8);
+
+/// Shown as the first (disabled) line of the tray menu.
+pub fn set_status(status: Status) { STATUS.store(status as u8, Ordering::Relaxed); }
+fn status() -> Status { match STATUS.load(Ordering::Relaxed) { 0 => Status::Running, 1 => Status::Stopped, _ => Status::StartFailed } }
+
+fn wide(text: &str) -> Vec<u16> { text.encode_utf16().chain(Some(0)).collect() }
 static URL: OnceLock<String> = OnceLock::new();
 static TASKBAR_CREATED: OnceLock<u32> = OnceLock::new();
 static ACTIONS: OnceLock<tokio::sync::mpsc::UnboundedSender<Action>> = OnceLock::new();
@@ -83,12 +92,23 @@ fn open_page() {
 }
 
 fn show_menu(window: HWND) {
+    let current = status();
+    let port = URL.get().and_then(|url| url.trim_end_matches('/').rsplit(':').next()).unwrap_or("");
+    let status_text = wide(&match current {
+        Status::Running => format!("状态：运行中（端口 {port}）"),
+        Status::Stopped => "状态：已停止".to_owned(),
+        Status::StartFailed => format!("状态：启动失败，端口 {port} 被占用"),
+    });
+    let running = current == Status::Running;
     let command = unsafe {
         let mut cursor = POINT::default();
         if GetCursorPos(&mut cursor) == 0 { return; }
         let menu = CreatePopupMenu();
         if menu.is_null() { return; }
-        AppendMenuW(menu, MF_STRING, 1, w!("打开页面"));
+        AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, status_text.as_ptr());
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        AppendMenuW(menu, MF_STRING | if running { 0 } else { MF_GRAYED }, 1, w!("打开页面"));
+        if running { AppendMenuW(menu, MF_STRING, 4, w!("停止服务")); } else { AppendMenuW(menu, MF_STRING, 5, w!("启动服务")); }
         AppendMenuW(menu, MF_STRING, 2, w!("重启服务"));
         AppendMenuW(menu, MF_STRING, 3, w!("关闭"));
         SetForegroundWindow(window);
@@ -99,16 +119,18 @@ fn show_menu(window: HWND) {
         command
     };
     if command == 1 { open_page(); return; }
-    let action = match command { 2 => Action::Restart, 3 => Action::Close, _ => return };
-    if STATE.get().is_some_and(|state| state.sync_lock.try_lock().is_err() || state.sample_lock.try_write().is_err()) {
+    let action = match command { 2 => Action::Restart, 3 => Action::Close, 4 => Action::Stop, 5 => Action::Start, _ => return };
+    if !matches!(action, Action::Start) && STATE.get().is_some_and(|state| state.sync_lock.try_lock().is_err() || state.sample_lock.try_write().is_err()) {
         let message = match action {
             Action::Restart => w!("有更新表或读取示例任务正在进行。确定要重启服务吗？"),
-            Action::Close => w!("有更新表或读取示例任务正在进行。确定要关闭服务吗？"),
+            Action::Stop => w!("有更新表或读取示例任务正在进行。确定要停止服务吗？"),
+            _ => w!("有更新表或读取示例任务正在进行。确定要关闭服务吗？"),
         };
         if unsafe { MessageBoxW(window, message, w!("MyMeta"), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) } != IDYES { return; }
     }
     if let Some(sender) = ACTIONS.get() {
-        unsafe { DestroyWindow(window); }
+        // Stop and start keep the tray icon; restart and close remove it before the process ends.
+        if matches!(action, Action::Restart | Action::Close) { unsafe { DestroyWindow(window); } }
         let _ = sender.send(action);
     }
 }
@@ -117,7 +139,7 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
     match message {
         TRAY_EVENT => {
             match lparam as u32 {
-                WM_LBUTTONDBLCLK => open_page(),
+                WM_LBUTTONDBLCLK if status() == Status::Running => open_page(),
                 WM_RBUTTONUP => show_menu(window),
                 _ => {}
             }

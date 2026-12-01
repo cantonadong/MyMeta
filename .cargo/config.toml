@@ -1,3 +1,11 @@
-# Static CRT so MyMeta.exe runs without the Visual C++ runtime.
+# The toolchain (rust-toolchain.toml) targets x86_64-pc-windows-gnullvm and links with llvm-mingw, so no Visual Studio
+# C++ tools are needed. build.ps1 puts llvm-mingw on PATH (default D:\Program\llvm-mingw, override with MYMETA_LLVM_MINGW).
+
+# Static CRT and libunwind so MyMeta.exe runs without extra DLLs.
+[target.x86_64-pc-windows-gnullvm]
+linker = "x86_64-w64-mingw32-clang"
+rustflags = ["-C", "target-feature=+crt-static"]
+
+# Still usable with an MSVC toolchain where Visual Studio Build Tools are installed.
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]

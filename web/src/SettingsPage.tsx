@@ -176,26 +176,24 @@ function DataCard({ hidden }: { hidden: boolean }) {
   const fileRef = useRef<HTMLInputElement>(null);
   const [busy, setBusy] = useState(false);
   const importFile = async (file: File) => {
-    const excel = /\.xlsx$/i.test(file.name);
-    if (!await confirmAction(excel ? t('从 Excel 更新业务信息？按业务键匹配，空单元格会清空对应内容；导入前会自动备份。') : t('用 JSON 文件替换全部人工维护内容（业务信息、规则、关联、流程、指标）？导入前会自动备份。'))) return;
+    if (!await confirmAction(t('用导出包替换全部人工维护内容和设置（表 / 字段备注、注意事项与规则、快筛、排序与隐藏、使用次数、手工血缘、关联、流程、指标、同步范围等）？包内 Excel 改过的内容会在此基础上更新；导入前会自动备份。'))) return;
     setBusy(true);
     try {
-      const body = excel ? await file.arrayBuffer() : await file.text();
-      const response = await fetch(excel ? '/api/import.xlsx' : '/api/import.json', { method: 'POST', headers: { 'Content-Type': excel ? 'application/octet-stream' : 'application/json' }, body });
+      const response = await fetch('/api/import', { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: await file.arrayBuffer() });
       const text = await response.text();
       if (!response.ok) throw new Error(t(text));
-      const result = JSON.parse(text);
-      toast(t('导入完成：{0}', Object.entries(result.counts).map(([k, v]) => `${label(k)} ${v}`).join('，')));
+      const result = JSON.parse(text) as { counts: Record<string, number> | null; excel: Record<string, number> | null };
+      const list = (counts: Record<string, number>) => Object.entries(counts).map(([k, v]) => `${label(k)} ${v}`).join('，');
+      toast([result.counts && t('导入完成：{0}', list(result.counts)), result.excel && t('Excel 更新：{0}', list(result.excel))].filter(Boolean).join('；'));
     } catch (e) { toast((e as Error).message); } finally { setBusy(false); if (fileRef.current) fileRef.current.value = ''; }
   };
   return <section id="settings-data" className="settings-card" hidden={hidden}>
     <h3>{t('导入导出')}</h3>
-    <p className="source-hint">{t('JSON 包含全部人工维护内容和设置（不含数据库密码），用于备份和 V1 → V2 迁移，导入时整体替换。Excel 包含对象、字段、规则三张表，可批量填写后导入更新。')}</p>
+    <p className="source-hint">{t('导出一个 zip 包，内含 JSON 和 Excel。JSON 包含全部人工维护内容和设置：表 / 字段备注、注意事项与规则、数据目录的快筛、置顶 / 置底 / 拖拽排序、隐藏的表和字段、使用次数、手工血缘、关联、流程、指标，以及同步范围、命名规则、脚本目录、自动清理等设置（不含数据库密码和界面语言）。Excel 包含对象、字段、规则三张表，可在包内直接修改。导入时先用 JSON 整体替换，再应用 Excel 中改过的内容；导入的自动清理规则需重新确认后才生效。')}</p>
     <div className="report-actions">
-      <a className="button-link" href="/api/export.json" download>{t('导出 JSON')}</a>
-      <a className="button-link" href="/api/export.xlsx" download>{t('导出 Excel')}</a>
-      <button disabled={busy} onClick={() => fileRef.current?.click()}>{busy ? <><span className="busy-spinner" />{t('导入中…')}</> : t('导入 JSON / Excel')}</button>
-      <input ref={fileRef} type="file" accept=".json,.xlsx" hidden onChange={e => e.target.files?.[0] && importFile(e.target.files[0])} />
+      <a className="button-link" href="/api/export.zip" download>{t('导出')}</a>
+      <button disabled={busy} onClick={() => fileRef.current?.click()}>{busy ? <><span className="busy-spinner" />{t('导入中…')}</> : t('导入')}</button>
+      <input ref={fileRef} type="file" accept=".zip,.json,.xlsx" hidden onChange={e => e.target.files?.[0] && importFile(e.target.files[0])} />
     </div>
   </section>;
 }

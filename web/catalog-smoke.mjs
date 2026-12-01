@@ -10,25 +10,40 @@ const loadTs = path => {
 const storage = new Map();
 globalThis.location = { search: '?mock' };
 globalThis.localStorage = { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) };
-const { defaultFilters, matchingObjects, moveObject, readQuickFilters, searchPattern, tableStructureTsv, writeQuickFilters } = await loadTs('./src/catalogPreferences.ts');
-assert.equal(tableStructureTsv('events', ['Field', 'Type', 'Sample'], [
-  { name: 'payload', data_type: 'text', sample: 'one\t"two"\nthree', is_deleted: 0 },
-  { name: 'private', data_type: 'text', sample: 'hidden', is_deleted: 0, is_sensitive: 1 },
+const { defaultFilters, fieldNotes, ruleValues, matchingObjects, moveObject, parseQuickFilters, readLegacyQuickFilters, searchPattern, tableStructureTsv } = await loadTs('./src/catalogPreferences.ts');
+assert.equal(tableStructureTsv('t', '', ['F'], []), 't\nF');
+assert.deepEqual(ruleValues(' US \r\nGB\n\nUS\n'), ['US', 'GB']);
+assert.equal(fieldNotes([
+  { kind: 'valid', value: 'US' }, { kind: 'filter', condition: 'is_test = 0' }, { kind: 'valid', value: 'GB' },
+  { kind: 'invalid', value: 'NULL' }, { kind: 'note', note: 'old note' },
+], { valid: 'E', invalid: 'X', filter: 'C' }, ' legacy '), 'E：US、GB\nX：NULL\nC：is_test = 0\nold note\nlegacy');
+assert.equal(fieldNotes([], { valid: 'E', invalid: 'X', filter: 'C' }, null), '');
+assert.equal(tableStructureTsv('t', '', ['F', 'T', 'C', 'S', 'N'], [{ name: 'c', data_type: 'int', sample: '1', is_deleted: 0, field_notes: 'E：1、2' }]), 't\nF\tT\tC\tS\tN\nc\tint\t\t1\tE：1、2');
+assert.equal(tableStructureTsv('events', 'Game events', ['Field', 'Type', 'Comment', 'Sample'], [
+  { name: 'payload', data_type: 'text', comment: 'db note', meaning: null, sample: 'one\t"two"\nthree', is_deleted: 0 },
+  { name: 'private', data_type: 'text', comment: 'db note', meaning: '本机', sample: 'hidden', is_deleted: 0, is_sensitive: 1 },
+  { name: 'cleared', data_type: 'int', comment: 'db note', meaning: '', sample: null, is_deleted: 0 },
   { name: 'old', data_type: 'text', sample: 'obsolete', is_deleted: 1 },
-]), 'events\nField\tType\tSample\npayload\ttext\t"one\t""two""\nthree"\nprivate\ttext\t');
+]), 'events\tGame events\nField\tType\tComment\tSample\npayload\ttext\tdb note\t"one\t""two""\nthree"\t\nprivate\ttext\t本机\t\t\ncleared\tint\t\t\t');
 assert.equal(searchPattern(' \t'), undefined);
 const highlights = 'VIEW view_count v1.2 v1x2 (测试)'.split(searchPattern('view view_count v1.2 (测试)'));
 assert.deepEqual(highlights.filter((_, index) => index % 2), ['VIEW', 'view_count', 'v1.2', '(测试)']);
-assert.deepEqual(readQuickFilters(), { order: [], hidden: [], bottom: [], presets: [] });
-const preferences = { order: ['a', 'b'], hidden: ['b'], bottom: ['b'], presets: [{ name: 'Events', filters: defaultFilters, terms: ['event'] }] };
-writeQuickFilters({ ...preferences, order: ['b', 'a', 'b'], pinned: ['a', 'a'], hidden: ['b', 'b', ''], sort: 'rows-desc', presets: [{ name: 'Events', filters: { ...defaultFilters, q: 'event', sort: 'name-desc', product: 'Legacy', tmp: true, deleted: true } }] });
-assert.deepEqual(readQuickFilters(), preferences);
-assert.deepEqual(moveObject(readQuickFilters().order, [{ key: 'a' }, { key: 'b' }], 0, 1).order, ['b', 'a']);
-assert.equal('product' in readQuickFilters().presets[0].filters, false);
-assert.equal('tmp' in readQuickFilters().presets[0].filters, false);
-assert.equal('deleted' in readQuickFilters().presets[0].filters, false);
-writeQuickFilters({ ...preferences, presets: [{ ...preferences.presets[0], terms: ['event', '20'] }] });
-assert.deepEqual(readQuickFilters().presets[0].terms, ['event', '20']);
+assert.equal(readLegacyQuickFilters(), undefined);
+assert.deepEqual(parseQuickFilters(null), { order: [], hidden: [], hiddenColumns: [], bottom: [], presets: [], selected: '' });
+assert.deepEqual(parseQuickFilters({ hiddenColumns: ['d.s.t.c', 'd.s.t.c', '', 3] }).hiddenColumns, ['d.s.t.c']);
+const preferences = { order: ['a', 'b'], hidden: ['b'], hiddenColumns: [], bottom: ['b'], presets: [{ name: 'Events', filters: defaultFilters, terms: ['event'] }], selected: 'Events' };
+const legacy = { ...preferences, selected: undefined, order: ['b', 'a', 'b'], pinned: ['a', 'a'], hidden: ['b', 'b', ''], sort: 'rows-desc', presets: [{ name: 'Events', filters: { ...defaultFilters, q: 'event', sort: 'name-desc', product: 'Legacy', tmp: true, deleted: true } }] };
+storage.set('mymeta-catalog-filters-mock', JSON.stringify(legacy));
+// Old browser-stored preferences (no `selected`) migrate with the first quick filter active.
+assert.deepEqual(readLegacyQuickFilters(), preferences);
+const parsed = parseQuickFilters(legacy);
+assert.deepEqual(moveObject(parsed.order, [{ key: 'a' }, { key: 'b' }], 0, 1).order, ['b', 'a']);
+assert.equal('product' in parsed.presets[0].filters, false);
+assert.equal('tmp' in parsed.presets[0].filters, false);
+assert.equal('deleted' in parsed.presets[0].filters, false);
+assert.deepEqual(parseQuickFilters({ ...preferences, presets: [{ ...preferences.presets[0], terms: ['event', '20'] }] }).presets[0].terms, ['event', '20']);
+assert.equal(parseQuickFilters({ ...preferences, selected: '' }).selected, '');
+assert.equal(parseQuickFilters({ ...preferences, selected: 'Gone' }).selected, '');
 assert.equal(storage.has('mymeta-catalog-filters'), false);
 const rows = ['a', 'b', 'c'].map(key => ({ key }));
 const moved = moveObject(['a', 'hidden', 'b'], rows, 2, 1);
@@ -81,6 +96,8 @@ assert.ok(byField.rows.some(row => !row.name.includes('country') && row.fields =
 assert.ok((await get('columns?q=country')).rows.every(row => row.name.includes('country')));
 const { scopes } = await get('settings');
 await mockApi('/api/settings', { method: 'PUT', body: JSON.stringify({ scopes: [{ ...scopes[0], display_name: 'Production' }, scopes[1]] }) }, '');
+await mockApi('/api/settings', { method: 'PUT', body: JSON.stringify({ catalog: preferences }) }, '');
+assert.deepEqual((await get('settings')).catalog, preferences);
 const status = await get('sync/status');
 assert.equal(status.scopes[0].label, 'proddb.public');
 assert.equal(status.scopes[0].display_name, 'Production');

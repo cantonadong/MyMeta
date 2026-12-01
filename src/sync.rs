@@ -226,7 +226,7 @@ fn diff(tx: &Transaction, run: i64, scope: &str, catalog: &catalog::Catalog, onl
                 if *deleted { d.log("column", &key, "status", Some("deleted"), Some("restored"))?; }
                 if data_type != &c.data_type {
                     d.log("column", &key, "data_type", Some(data_type), Some(&c.data_type))?;
-                    let downstream: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM lineage WHERE upstream = ?)", [&object_key], |r| r.get(0))?;
+                    let downstream: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM lineage WHERE upstream = ?1) OR EXISTS(SELECT 1 FROM lineage_manual WHERE upstream = ?1)", [&object_key], |r| r.get(0))?;
                     if downstream { d.todo("check_downstream", &key)?; }
                 }
                 if *nullable != c.nullable { d.log("column", &key, "nullable", Some(&nullable.to_string()), Some(&c.nullable.to_string()))?; }

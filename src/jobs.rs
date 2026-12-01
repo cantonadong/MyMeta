@@ -112,6 +112,8 @@ fn due(db: &Connection, name: &str, time: &str) -> bool {
 
 pub async fn scheduler(state: Arc<AppState>) {
     loop {
+        // While stopped from the tray, due jobs wait and run once the service is started again.
+        if crate::service_stopped() { tokio::time::sleep(Duration::from_secs(60)).await; continue; }
         if due(&state.db.lock().unwrap(), "backup", "00:00") && let Err(e) = backup(&state, "") { eprintln!("backup failed: {e}"); }
         let freshness_time = { let db = state.db.lock().unwrap(); store::setting(&db, "freshness_time").and_then(|v| v.as_str().map(str::to_owned)).unwrap_or("03:00".into()) };
         if due(&state.db.lock().unwrap(), "freshness", &freshness_time) { biz::freshness_all(&state).await; }

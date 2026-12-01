@@ -48,6 +48,8 @@ CREATE TABLE IF NOT EXISTS flow_step (
 CREATE TABLE IF NOT EXISTS metric (
   id INTEGER PRIMARY KEY, name_cn TEXT NOT NULL, name_en TEXT, definition TEXT, formula TEXT, numerator TEXT, denominator TEXT,
   object_key TEXT, column_name TEXT, used_by TEXT, builtin INTEGER NOT NULL DEFAULT 0, updated_at TEXT);
+-- Local usage of catalog objects (expand, copy name, copy structure); orders the catalog, never touched by sync.
+CREATE TABLE IF NOT EXISTS object_usage (key TEXT PRIMARY KEY, count INTEGER NOT NULL DEFAULT 0, last_used_at TEXT);
 -- Derived data (rebuilt by jobs / parsers).
 CREATE TABLE IF NOT EXISTS freshness (key TEXT PRIMARY KEY, date_column TEXT, max_date TEXT, checked_at TEXT, error TEXT);
 CREATE TABLE IF NOT EXISTS table_sample_read (key TEXT PRIMARY KEY, read_at TEXT NOT NULL);
@@ -55,6 +57,9 @@ CREATE TABLE IF NOT EXISTS lineage (
   id INTEGER PRIMARY KEY, source TEXT NOT NULL, origin TEXT NOT NULL, upstream TEXT NOT NULL, downstream TEXT NOT NULL,
   upstream_column TEXT, downstream_column TEXT, expression TEXT, parsed_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS lineage_up ON lineage(upstream);
+-- Manually added table-level lineage; parsing and sync never write it.
+CREATE TABLE IF NOT EXISTS lineage_manual (upstream TEXT NOT NULL, downstream TEXT NOT NULL, note TEXT, created_at TEXT NOT NULL, PRIMARY KEY (upstream, downstream));
+CREATE INDEX IF NOT EXISTS lineage_manual_down ON lineage_manual(downstream);
 CREATE INDEX IF NOT EXISTS lineage_down ON lineage(downstream);
 CREATE INDEX IF NOT EXISTS lineage_origin ON lineage(source, origin);
 CREATE TABLE IF NOT EXISTS script (path TEXT PRIMARY KEY, folder TEXT, modified TEXT, writes TEXT, reads TEXT, error TEXT, parsed_at TEXT);

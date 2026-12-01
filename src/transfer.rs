@@ -1,4 +1,5 @@
-//! Import / export of manual metadata (F9.3): JSON for backup and V1 → V2 migration, Excel for reading and bulk editing.
+//! Import / export of manual metadata and settings (F9.3) as one zip: JSON for backup and V1 → V2 migration,
+//! Excel for reading and bulk editing.
 use crate::{AppState, api::{ApiResult, fail, rows}, jobs, manual, naming, store::{self, NOW}};
 use axum::{Json, body::Bytes, extract::State, http::{StatusCode, header}, response::{IntoResponse, Response}};
 use calamine::{Data, Reader, Xlsx};
@@ -7,8 +8,15 @@ use serde_json::{Map, Value, json};
 use std::sync::Arc;
 
 type St = State<Arc<AppState>>;
-const TABLES: [&str; 6] = ["object_biz", "column_biz", "rule", "relation", "flow_step", "metric"];
-const SETTINGS: [&str; 7] = ["scopes", "sync_interval_minutes", "naming", "script_folders", "freshness_time", "mybi_path", "rename_threshold"];
+const TABLES: [&str; 8] = ["object_biz", "column_biz", "rule", "relation", "flow_step", "metric", "object_usage", "lineage_manual"];
+const SETTINGS: [&str; 9] = ["scopes", "sync_interval_minutes", "naming", "script_folders", "freshness_time", "mybi_path", "rename_threshold", "catalog", "cleanup"];
+
+/// The cleanup rule is restored without its confirmation, so an imported rule never starts dropping objects until confirmed again here.
+fn imported_setting(key: &str, value: &Value) -> Value {
+    let mut value = value.clone();
+    if key == "cleanup" && let Some(rule) = value.as_object_mut() { rule.insert("confirmed".into(), Value::Null); }
+    value
+}
 
 fn download(bytes: Vec<u8>, kind: &str, name: &str) -> Response {
     ([(header::CONTENT_TYPE, kind.to_owned()), (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{name}\""))], bytes).into_response()
@@ -16,23 +24,91 @@ fn download(bytes: Vec<u8>, kind: &str, name: &str) -> Response {
 
 fn date(db: &Connection) -> String { db.query_row("SELECT strftime('%Y%m%d', 'now')", [], |r| r.get(0)).unwrap_or_default() }
 
-pub async fn export_json(State(s): St) -> Result<Response, (StatusCode, String)> {
+type Error = (StatusCode, String);
+const JSON_ENTRY: &str = "mymeta.json";
+const XLSX_ENTRY: &str = "mymeta.xlsx";
+fn bad(message: impl Into<String>) -> Error { (StatusCode::BAD_REQUEST, message.into()) }
+
+/// One zip with the full restore file (mymeta.json) and the editable workbook (mymeta.xlsx).
+/// The JSON records the workbook's CRC32 so an import can tell whether the workbook was edited.
+pub async fn export_zip(State(s): St) -> Result<Response, Error> {
+    use std::io::Write;
     let db = s.db.lock().unwrap();
-    let mut tables = Map::new();
-    for table in TABLES { tables.insert(table.into(), json!(rows(&db, &format!("SELECT * FROM {table}"), &[])?)); }
-    let settings: Map<String, Value> = SETTINGS.iter().filter_map(|k| store::setting(&db, k).map(|v| (k.to_string(), v))).collect();
-    let body = json!({ "format": "mymeta", "version": 1, "exported_at": db.query_row(&format!("SELECT {NOW}"), [], |r| r.get::<_, String>(0)).map_err(fail)?, "settings": settings, "tables": tables });
-    Ok(download(serde_json::to_vec_pretty(&body).map_err(fail)?, "application/json", &format!("mymeta-{}.json", date(&db))))
+    let workbook = xlsx_bytes(&db)?;
+    let mut body = json_value(&db)?;
+    body["excel_crc32"] = json!(crc32fast::hash(&workbook));
+    let mut archive = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    for (name, bytes) in [(JSON_ENTRY, serde_json::to_vec_pretty(&body).map_err(fail)?), (XLSX_ENTRY, workbook)] {
+        archive.start_file(name, options).map_err(fail)?;
+        archive.write_all(&bytes).map_err(fail)?;
+    }
+    let bytes = archive.finish().map_err(fail)?.into_inner();
+    Ok(download(bytes, "application/zip", &format!("mymeta-{}.zip", date(&db))))
 }
 
-/// Replaces all manual content with the file's content (restore semantics). A backup is taken first.
-pub async fn import_json(State(s): St, Json(body): Json<Value>) -> ApiResult {
-    if body["format"] != "mymeta" || !body["tables"].is_object() { return Err((StatusCode::BAD_REQUEST, "不是 MyMeta 导出文件".into())); }
+fn json_value(db: &Connection) -> Result<Value, Error> {
+    let mut tables = Map::new();
+    for table in TABLES { tables.insert(table.into(), json!(rows(db, &format!("SELECT * FROM {table}"), &[])?)); }
+    let settings: Map<String, Value> = SETTINGS.iter().filter_map(|k| store::setting(db, k).map(|v| (k.to_string(), v))).collect();
+    Ok(json!({ "format": "mymeta", "version": 1, "exported_at": db.query_row(&format!("SELECT {NOW}"), [], |r| r.get::<_, String>(0)).map_err(fail)?, "settings": settings, "tables": tables }))
+}
+
+/// What an uploaded file holds: the restore JSON and/or a workbook to apply on top.
+struct Upload { json: Option<Value>, workbook: Option<Vec<u8>> }
+
+fn read_upload(body: &[u8]) -> Result<Upload, Error> {
+    use std::io::Read;
+    let not_ours = || bad("不是 MyMeta 导出文件");
+    if !body.starts_with(b"PK") {
+        // Plain JSON exported before 1.2.0.
+        return Ok(Upload { json: Some(serde_json::from_slice(body).map_err(|_| not_ours())?), workbook: None });
+    }
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(body)).map_err(|_| not_ours())?;
+    if archive.index_for_name(JSON_ENTRY).is_none() {
+        // A workbook on its own (an .xlsx is a zip too).
+        if archive.index_for_name("[Content_Types].xml").is_none() { return Err(not_ours()); }
+        return Ok(Upload { json: None, workbook: Some(body.to_vec()) });
+    }
+    let mut read = |name: &str| -> Result<Option<Vec<u8>>, Error> {
+        let Ok(mut entry) = archive.by_name(name) else { return Ok(None) };
+        let mut bytes = Vec::new();
+        entry.read_to_end(&mut bytes).map_err(|e| bad(format!("无法读取 {name}：{e}")))?;
+        Ok(Some(bytes))
+    };
+    let json: Value = serde_json::from_slice(&read(JSON_ENTRY)?.unwrap_or_default()).map_err(|_| not_ours())?;
+    // The workbook is applied only when it was edited after export; an untouched one would just repeat the JSON.
+    let workbook = read(XLSX_ENTRY)?.filter(|bytes| json["excel_crc32"].as_u64() != Some(crc32fast::hash(bytes) as u64));
+    Ok(Upload { json: Some(json), workbook })
+}
+
+/// Imports a zip from `export_zip` (or a plain JSON / workbook): the JSON replaces all manual content and settings,
+/// then an edited workbook updates business fields on top. One backup is taken first and everything runs in one transaction.
+pub async fn import(State(s): St, body: Bytes) -> ApiResult {
+    let upload = read_upload(&body)?;
+    if let Some(json) = &upload.json && (json["format"] != "mymeta" || !json["tables"].is_object()) { return Err(bad("不是 MyMeta 导出文件")); }
+    let mut book = match &upload.workbook {
+        Some(bytes) => Some(Xlsx::new(std::io::Cursor::new(bytes.clone())).map_err(|e| bad(format!("无法读取 Excel：{e}")))?),
+        None => None,
+    };
     let backup = jobs::backup(&s, "-before-import").map_err(fail)?;
     let mut db = s.db.lock().unwrap();
     let tx = db.transaction().map_err(fail)?;
+    let counts = match &upload.json { Some(json) => Some(restore_json(&tx, json)?), None => None };
+    let excel = match &mut book { Some(book) => Some(update_from_xlsx(&tx, book)?), None => None };
+    tx.commit().map_err(fail)?;
+    drop(db);
+    // Sync interval and job times may have changed.
+    s.schedule_changed.notify_one();
+    Ok(Json(json!({ "counts": counts, "excel": excel, "backup": backup })))
+}
+
+/// Replaces all manual content with the file's content (restore semantics).
+fn restore_json(tx: &Connection, body: &Value) -> Result<Map<String, Value>, Error> {
     let mut counts = Map::new();
     for table in TABLES {
+        // Files from before a table existed (e.g. object_usage) leave that table as it is.
+        if body["tables"].get(table).is_none() { continue; }
         let columns: Vec<String> = { let mut stmt = tx.prepare(&format!("SELECT name FROM pragma_table_info('{table}')")).map_err(fail)?; stmt.query_map([], |r| r.get(0)).map_err(fail)?.flatten().collect() };
         tx.execute(&format!("DELETE FROM {table}"), []).map_err(fail)?;
         let items = body["tables"][table].as_array().cloned().unwrap_or_default();
@@ -46,17 +122,17 @@ pub async fn import_json(State(s): St, Json(body): Json<Value>) -> ApiResult {
                 Value::Bool(b) => rusqlite::types::Value::Integer(*b as i64),
                 other => rusqlite::types::Value::Text(other.to_string()),
             }).collect();
-            tx.execute(&format!("INSERT INTO {table} ({}) VALUES ({})", present.iter().map(|c| c.as_str()).collect::<Vec<_>>().join(", "), vec!["?"; present.len()].join(", ")), rusqlite::params_from_iter(values.iter())).map_err(|e| (StatusCode::BAD_REQUEST, format!("{table}: {e}")))?;
+            tx.execute(&format!("INSERT INTO {table} ({}) VALUES ({})", present.iter().map(|c| c.as_str()).collect::<Vec<_>>().join(", "), vec!["?"; present.len()].join(", ")), rusqlite::params_from_iter(values.iter())).map_err(|e| bad(format!("{table}: {e}")))?;
         }
         counts.insert(table.into(), json!(items.len()));
     }
     if let Some(settings) = body["settings"].as_object() {
-        for (k, v) in settings { if SETTINGS.contains(&k.as_str()) { store::set_setting(&tx, k, v).map_err(fail)?; } }
+        for (k, v) in settings { if SETTINGS.contains(&k.as_str()) { store::set_setting(tx, k, &imported_setting(k, v)).map_err(fail)?; } }
+        counts.insert("settings".into(), json!(settings.keys().filter(|k| SETTINGS.contains(&k.as_str())).count()));
     }
-    naming::refresh(&tx, None).map_err(fail)?;
-    manual::log(&tx, "system", "import", "json", None, Some(&Value::Object(counts.clone()).to_string())).map_err(fail)?;
-    tx.commit().map_err(fail)?;
-    Ok(Json(json!({ "counts": counts, "backup": backup })))
+    naming::refresh(tx, None).map_err(fail)?;
+    manual::log(tx, "system", "import", "json", None, Some(&Value::Object(counts.clone()).to_string())).map_err(fail)?;
+    Ok(counts)
 }
 
 // Excel layout: sheet name, query, (header, column) pairs. The first column is the business key used on import.
@@ -65,8 +141,7 @@ const COLUMN_COLUMNS: [(&str, &str); 11] = [("业务键", "key"), ("字段类型
 const RULE_COLUMNS: [(&str, &str); 6] = [("ID", "id"), ("目标（对象或字段）", "target_key"), ("规则类型", "kind"), ("取值", "value"), ("SQL 条件", "condition"), ("说明", "note")];
 const READ_ONLY: [&str; 4] = ["kind", "comment", "data_type", "object_key"];
 
-pub async fn export_xlsx(State(s): St) -> Result<Response, (StatusCode, String)> {
-    let db = s.db.lock().unwrap();
+fn xlsx_bytes(db: &Connection) -> Result<Vec<u8>, Error> {
     let mut book = rust_xlsxwriter::Workbook::new();
     let bold = rust_xlsxwriter::Format::new().set_bold();
     let sheets: [(&str, &[(&str, &str)], &str); 3] = [
@@ -93,8 +168,7 @@ pub async fn export_xlsx(State(s): St) -> Result<Response, (StatusCode, String)>
         }
         sheet.set_freeze_panes(1, 1).map_err(fail)?;
     }
-    let bytes = book.save_to_buffer().map_err(fail)?;
-    Ok(download(bytes, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", &format!("mymeta-{}.xlsx", date(&db))))
+    book.save_to_buffer().map_err(fail)
 }
 
 fn cell(data: &Data) -> Value {
@@ -109,11 +183,7 @@ fn cell(data: &Data) -> Value {
 }
 
 /// Updates business fields from an exported workbook (matched by key); empty cells clear values. Changes are logged.
-pub async fn import_xlsx(State(s): St, body: Bytes) -> ApiResult {
-    let mut book: Xlsx<_> = Xlsx::new(std::io::Cursor::new(body.to_vec())).map_err(|e| (StatusCode::BAD_REQUEST, format!("无法读取 Excel：{e}")))?;
-    let backup = jobs::backup(&s, "-before-import").map_err(fail)?;
-    let mut db = s.db.lock().unwrap();
-    let tx = db.transaction().map_err(fail)?;
+fn update_from_xlsx(tx: &Connection, book: &mut Xlsx<std::io::Cursor<Vec<u8>>>) -> Result<Map<String, Value>, Error> {
     let mut counts = Map::new();
     for (sheet, columns, table) in [("对象", &OBJECT_COLUMNS[..], "object_biz"), ("字段", &COLUMN_COLUMNS[..], "column_biz"), ("规则", &RULE_COLUMNS[..], "rule")] {
         let Ok(range) = book.worksheet_range(sheet) else { continue };
@@ -135,14 +205,56 @@ pub async fn import_xlsx(State(s): St, body: Bytes) -> ApiResult {
                 let exists: bool = tx.query_row(&format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE key = ?)"), [row["key"].as_str().unwrap_or_default()], |r| r.get(0)).map_err(fail)?;
                 if empty && !exists { continue; }
             }
-            manual::upsert(&tx, spec, &row).map_err(|e| (StatusCode::BAD_REQUEST, format!("{sheet}: {e}")))?;
+            manual::upsert(tx, spec, &row).map_err(|e| bad(format!("{sheet}: {e}")))?;
             n += 1;
         }
         counts.insert(table.into(), json!(n));
     }
-    manual::log(&tx, "system", "import", "xlsx", None, Some(&Value::Object(counts.clone()).to_string())).map_err(fail)?;
-    tx.commit().map_err(fail)?;
-    Ok(Json(json!({ "counts": counts, "backup": backup })))
+    manual::log(tx, "system", "import", "xlsx", None, Some(&Value::Object(counts.clone()).to_string())).map_err(fail)?;
+    Ok(counts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn imported_cleanup_rule_needs_confirmation_again() {
+        let rule = json!({ "enabled": true, "pattern": "x_(\\d{8})", "days": 3, "time": "02:00", "confirmed": { "pattern": "x_(\\d{8})", "days": 3 } });
+        let imported = imported_setting("cleanup", &rule);
+        assert_eq!(imported["confirmed"], Value::Null);
+        assert_eq!(imported["days"], json!(3));
+        let catalog = json!({ "order": ["a"], "hiddenColumns": ["a.b"] });
+        assert_eq!(imported_setting("catalog", &catalog), catalog);
+    }
+
+    fn bundle(json: &Value, workbook: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let mut archive = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for (name, bytes) in [(JSON_ENTRY, serde_json::to_vec(json).unwrap()), (XLSX_ENTRY, workbook.to_vec())] {
+            archive.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            archive.write_all(&bytes).unwrap();
+        }
+        archive.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn upload_applies_the_workbook_only_when_edited() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE object_tech (key TEXT, kind TEXT, comment TEXT, is_deleted INTEGER); CREATE TABLE object_biz (key TEXT, cn_name TEXT, description TEXT, product TEXT, layer TEXT, grain TEXT, primary_key TEXT, source_tables TEXT, refresh_method TEXT, maintainer TEXT, is_temporary INTEGER, date_column TEXT);
+            CREATE TABLE column_tech (key TEXT, object_key TEXT, data_type TEXT, comment TEXT, ordinal INTEGER, is_deleted INTEGER); CREATE TABLE column_biz (key TEXT, meaning TEXT, unit TEXT, currency TEXT, timezone TEXT, is_sensitive INTEGER, notes TEXT, sample TEXT);
+            CREATE TABLE rule (id INTEGER, target_key TEXT, kind TEXT, value TEXT, condition TEXT, note TEXT);").unwrap();
+        let workbook = xlsx_bytes(&db).unwrap();
+        let json = json!({ "format": "mymeta", "tables": {}, "excel_crc32": crc32fast::hash(&workbook) });
+        let untouched = read_upload(&bundle(&json, &workbook)).unwrap();
+        assert!(untouched.json.is_some() && untouched.workbook.is_none());
+        let edited = read_upload(&bundle(&json, b"changed")).unwrap();
+        assert_eq!(edited.workbook.as_deref(), Some(&b"changed"[..]));
+        let alone = read_upload(&workbook).unwrap();
+        assert!(alone.json.is_none() && alone.workbook.is_some());
+        assert!(read_upload(br#"{"format":"mymeta","tables":{}}"#).unwrap().json.is_some());
+        assert!(read_upload(b"not a file").is_err());
+    }
 }
 
 /// Built-in industry metric definitions (F7.3), inserted once.

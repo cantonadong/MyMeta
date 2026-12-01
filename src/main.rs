@@ -16,7 +16,11 @@ mod transfer;
 mod tray;
 
 use axum::{http::{StatusCode, Uri, header}, response::{IntoResponse, Response}};
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{path::PathBuf, sync::{Arc, atomic::{AtomicBool, Ordering}}, time::Duration};
+
+/// Set while the service is stopped from the tray: the web server is down and scheduled sync and jobs are skipped.
+pub static SERVICE_STOPPED: AtomicBool = AtomicBool::new(false);
+pub fn service_stopped() -> bool { SERVICE_STOPPED.load(Ordering::Relaxed) }
 
 pub struct AppState {
     pub db: store::Db,
@@ -60,6 +64,12 @@ fn open_browser(url: &str) {
     let _ = url;
 }
 
+#[cfg(windows)]
+fn state_changed(url: &str) {
+    tray::set_status(tray::Status::Running);
+    println!("MyMeta 运行中：{url}");
+}
+
 fn main() {
     // SQL parsing of large view definitions recurses deeply; the default 2 MB worker stack is not enough.
     let restart = tokio::runtime::Builder::new_multi_thread().enable_all().thread_stack_size(32 << 20).build().expect("tokio runtime").block_on(run());
@@ -93,7 +103,7 @@ async fn run() -> bool {
     tokio::spawn(async move {
         let mut trigger = "startup";
         loop {
-            sync::run(&scheduler, None, None, trigger).await;
+            if !service_stopped() { sync::run(&scheduler, None, None, trigger).await; }
             trigger = "schedule";
             let minutes = sync::interval_minutes(&scheduler.db.lock().unwrap());
             // Changing settings restarts the wait, so a new interval applies right away.
@@ -114,25 +124,51 @@ async fn run() -> bool {
     println!("MyMeta 运行中：{url}");
     if browser { open_browser(&url); }
     let app = api::router().fallback(assets).layer(axum::extract::DefaultBodyLimit::max(64 << 20)).with_state(state);
-    let server = axum::serve(listener, app);
     #[cfg(windows)]
     {
         use std::future::IntoFuture;
-        let (stop, stopped) = tokio::sync::oneshot::channel();
-        let server = server.with_graceful_shutdown(async { let _ = stopped.await; }).into_future();
-        tokio::pin!(server);
-        return tokio::select! {
-            result = &mut server => { result.expect("serve"); false }
-            action = tray_actions.recv() => {
+        let mut listener = Some(listener);
+        loop {
+            // Serving: wait for the server to end or a tray action.
+            if let Some(listener) = listener.take() {
+                let (stop, stopped) = tokio::sync::oneshot::channel();
+                let server = axum::serve(listener, app.clone()).with_graceful_shutdown(async { let _ = stopped.await; }).into_future();
+                tokio::pin!(server);
+                let action = tokio::select! {
+                    result = &mut server => { result.expect("serve"); return false; }
+                    action = tray_actions.recv() => action,
+                };
                 let _ = stop.send(());
                 let _ = tokio::time::timeout(Duration::from_secs(3), &mut server).await;
-                matches!(action, Some(tray::Action::Restart))
+                match action {
+                    Some(tray::Action::Stop) => {
+                        SERVICE_STOPPED.store(true, Ordering::Relaxed);
+                        tray::set_status(tray::Status::Stopped);
+                        println!("MyMeta 已停止");
+                    }
+                    Some(tray::Action::Restart) => return true,
+                    _ => return false,
+                }
             }
-        };
+            // Stopped: only the tray runs until it starts, restarts or closes the service.
+            match tray_actions.recv().await {
+                Some(tray::Action::Start) => match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
+                    Ok(bound) => {
+                        listener = Some(bound);
+                        SERVICE_STOPPED.store(false, Ordering::Relaxed);
+                        state_changed(&url);
+                    }
+                    Err(error) => { eprintln!("MyMeta could not listen on {url}: {error}"); tray::set_status(tray::Status::StartFailed); }
+                },
+                Some(tray::Action::Restart) => return true,
+                Some(tray::Action::Stop) => {}
+                _ => return false,
+            }
+        }
     }
     #[cfg(not(windows))]
     {
-        server.await.expect("serve");
+        axum::serve(listener, app).await.expect("serve");
         false
     }
 }

@@ -45,10 +45,16 @@ const graphNodes = [
   { key: 'mybi:report:1', name: 'BTD6 周报', kind: 'mybi_report', depth: 2, external: true },
 ];
 const graphEdges = [[1, 0], [2, 0], [0, 3], [3, 4]].map(([a, b]) => ({ from: graphNodes[a].key, to: graphNodes[b].key, sources: 'view' }));
+let manualEdges: { upstream: string; downstream: string; note: string | null; created_at: string }[] = [
+  { upstream: graphNodes[4].key, downstream: graphNodes[1].key, note: '每日脚本回写', created_at: now },
+];
+/** Mock graph edges include manual ones between nodes of the sample graph. */
+const mockGraphEdges = () => [...graphEdges, ...manualEdges.filter(edge => graphNodes.some(node => node.key === edge.upstream) && graphNodes.some(node => node.key === edge.downstream))
+  .map(edge => ({ from: edge.upstream, to: edge.downstream, sources: 'manual' }))];
 const relations = [{ id: 1, left_key: objects[0].key, right_key: objects[2].key, key_pairs: [[objects[0].key + '.country', objects[2].key + '.country']], kind: 'n:n', note: '按国家对照收入与下载', diff_note: 'proddb 为 ISO2，nkreportr 为 Steam 国家名', status: 'confirmed', left_name: objects[0].name, right_name: objects[2].name, cross_db: 1 }];
 const metrics = [{ id: 1, name_cn: 'D1 留存率', name_en: 'D1 retention', definition: '某日新增用户中，第 1 天（次日）再次活跃的比例', formula: 'D1 活跃新增用户数 / 当日新增用户数', numerator: '第 1 天仍活跃的当日新增用户数', denominator: '当日新增用户数', object_key: objects[1].key, column_name: 'unlock_users', used_by: ['mybi:dataset:1'], builtin: 1 }];
 const steps = [['安装', 'btd6mobile_installs'], ['首次启动', 'btd6mobile_sessions'], ['关卡', 'btd6mobile_starttrack'], ['付费', objects[0].name]].map(([name, table], i) => ({ id: i + 1, product: 'BTD6', flow: '新手流程', step_no: i + 1, name, object_key: 'proddb.public.' + table, columns: 'userid, created_at', note: '' }));
-const settings = { scopes: [{ profile: 'ProdDB', schema: 'public' }, { profile: 'NKReportR', schema: 'public' }] as { profile: string; schema: string; display_name?: string }[], sync_interval_minutes: 1440, rename_threshold: 0.8, freshness_time: '03:00', mybi_path: 'C:\\Program\\MyBI\\data-workbench.db',
+const settings = { catalog: null as unknown, scopes:[{ profile: 'ProdDB', schema: 'public' }, { profile: 'NKReportR', schema: 'public' }] as { profile: string; schema: string; display_name?: string }[], sync_interval_minutes: 1440, rename_threshold: 0.8, freshness_time: '03:00', mybi_path: 'C:\\Program\\MyBI\\data-workbench.db',
   naming: { products: { btd6mobile: 'BTD6', blitzmobile: 'Blitz', zamobile: 'ZAR' }, maintainers: { cd: 'Carl Dong' }, layer_synonyms: { detail: 'dtl', topic: 'tpc' }, grains: ['daily', 'weekly', 'monthly', 'latest'], grain_synonyms: { d: 'daily' } },
   script_folders: [{ path: 'C:\\etl\\sql', database: 'proddb', schema: 'public' }],
   cleanup: { enabled: true, pattern: '^[a-z0-9]+_cd_tmp_[a-z0-9_]+_(\\d{8})(_mv)?$', days: 1, time: '02:00', confirmed: null, effective: false } };
@@ -111,9 +117,25 @@ export async function mockApi(path: string, init: RequestInit | undefined, mode:
     return { updated };
   }
   if (route === '/api/lineage/rebuild') return { views: 359, scripts: 1, parse_errors: 0 };
+  if (route === '/api/lineage/manual') {
+    if (init?.method === 'POST' || init?.method === 'DELETE') {
+      const { upstream, downstream, note } = JSON.parse(String(init.body));
+      const same = (edge: { upstream: string; downstream: string }) => edge.upstream === upstream && edge.downstream === downstream;
+      if (init.method === 'DELETE') { manualEdges = manualEdges.filter(edge => !same(edge)); return { ok: true }; }
+      if (upstream === downstream) throw new Error('上游和下游不能是同一个对象');
+      if (manualEdges.some(same)) throw new Error('该血缘已存在');
+      manualEdges.unshift({ upstream, downstream, note: note?.trim() || null, created_at: now });
+      return { ok: true };
+    }
+    const key = params.get('key');
+    const name = (key: string) => graphNodes.find(node => node.key === key)?.name ?? key.split('.').pop()!;
+    return manualEdges.filter(edge => edge.upstream === key || edge.downstream === key)
+      .map(edge => ({ ...edge, upstream_name: name(edge.upstream), downstream_name: name(edge.downstream) }));
+  }
   if (route === '/api/settings' && init?.method === 'PUT') {
     const body = JSON.parse(String(init.body));
     if (body.scopes) settings.scopes = body.scopes;
+    if ('catalog' in body) settings.catalog = body.catalog;
     return settings;
   }
   if (init?.method && init.method !== 'GET' && !catalog) return route === '/api/sync' ? [run(9, 'proddb.public', { trigger: 'manual' }), run(10, 'nkreportr.public', { trigger: 'manual', status: 'error', error: 'timeout expired', summary: null })] : { ok: true };
@@ -166,7 +188,7 @@ export async function mockApi(path: string, init: RequestInit | undefined, mode:
     }
     case '/api/sql-template': return { sql: 'SELECT\n    "event_date",\n    "country"  -- 用户所在国家\nFROM "public"."btd6mobile_cd_fct_iap_daily"\nWHERE is_test = 0  -- 所有报表\n  AND "country" <> \'XX\'\n;' };
     case '/api/comment-sql': return { sql: empty ? '' : 'COMMENT ON TABLE "public"."btd6mobile_cd_fct_iap_daily" IS \'BTD6 每日 IAP 收入\';' };
-    case '/api/lineage/graph': return empty ? { nodes: [], edges: [], column_edges: [] } : { nodes: graphNodes, edges: graphEdges, truncated: false, column_edges: [{ upstream: graphNodes[2].key, upstream_column: 'userid', downstream: graphNodes[0].key, downstream_column: 'unlock_users', expression: 'COUNT(DISTINCT userid)' }] };
+    case '/api/lineage/graph': return empty ? { nodes: [], edges: [], column_edges: [] } : { nodes: graphNodes, edges: mockGraphEdges(), truncated: false, column_edges: [{ upstream: graphNodes[2].key, upstream_column: 'userid', downstream: graphNodes[0].key, downstream_column: 'unlock_users', expression: 'COUNT(DISTINCT userid)' }] };
     case '/api/lineage/impact': return empty ? { objects: [], columns: [] } : { objects: graphNodes.slice(3).map(n => ({ ...n, via: graphNodes[0].key, sources: 'mybi' })), columns: [] };
     case '/api/lineage/violations': return empty ? [] : [{ upstream: 'proddb.public.zamobile_cd_topic_session', downstream: 'proddb.public.zamobile_cd_fct_game', upstream_layer: 'tpc', downstream_layer: 'fct', kind: 'reverse', sources: 'view' }];
     case '/api/relations': return empty ? [] : params.get('status') === 'suggested' ? [{ ...relations[0], id: 2, status: 'suggested', kind: null, note: null, diff_note: null, cross_db: 0 }] : relations;

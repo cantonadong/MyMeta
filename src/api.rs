@@ -24,6 +24,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/api/sync/status", get(sync_status))
         .route("/api/sync/runs", get(sync_runs))
         .route("/api/objects", get(objects).post(ordered_objects))
+        .route("/api/usage", post(record_usage))
         .route("/api/object", get(biz::object))
         .route("/api/comment-sql", get(biz::comments))
         .route("/api/sql-template", get(biz::sql_template))
@@ -37,6 +38,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/api/lineage/impact", get(lineage::impact))
         .route("/api/lineage/violations", get(lineage::violations))
         .route("/api/lineage/rebuild", post(lineage::rebuild))
+        .route("/api/lineage/manual", get(lineage::manual_edges).post(lineage::add_manual_edge).delete(lineage::remove_manual_edge))
         .route("/api/scripts", get(lineage::scripts))
         .route("/api/refresh/objects", get(lineage::refresh_objects))
         .route("/api/refresh/mybi", get(lineage::mybi_tasks))
@@ -45,10 +47,8 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/api/cleanup", get(jobs::cleanup_preview).post(jobs::cleanup_now))
         .route("/api/freshness/all", post(jobs::freshness_now))
         .route("/api/backup", post(jobs::backup_now))
-        .route("/api/export.json", get(transfer::export_json))
-        .route("/api/import.json", post(transfer::import_json))
-        .route("/api/export.xlsx", get(transfer::export_xlsx))
-        .route("/api/import.xlsx", post(transfer::import_xlsx))
+        .route("/api/export.zip", get(transfer::export_zip))
+        .route("/api/import", post(transfer::import))
         .route("/api/m/{table}/{pk}", axum::routing::delete(manual::remove))
         .route("/api/columns", get(columns).post(visible_columns))
         .route("/api/todos", get(todos))
@@ -111,6 +111,8 @@ fn settings_json(db: &Connection) -> Value {
         "cleanup": crate::jobs::cleanup_config(db),
         "mybi_path": crate::mybi::path(db),
         "rename_threshold": store::setting(db, "rename_threshold").unwrap_or(json!(0.8)),
+        // Catalog quick filters, pinned / bottom / hidden objects and the selected quick filter; null until first saved.
+        "catalog": store::setting(db, "catalog"),
     })
 }
 
@@ -141,6 +143,7 @@ async fn put_settings(State(s): St, Json(body): Json<Map<String, Value>>) -> Api
             "script_folders" => if !value.as_array().is_some_and(|a| a.iter().all(|f| f["path"].as_str().is_some_and(|p| !p.trim().is_empty()) && f["database"].as_str().is_some_and(|d| !d.is_empty()) && f["schema"].as_str().is_some_and(|d| !d.is_empty()))) { return bad("脚本目录、库和模式不能为空"); },
             "cleanup" => if let Err(e) = crate::jobs::validate_cleanup(value) { return bad(&e); },
             "mybi_path" => if value.as_str().is_none() { return bad("MyBI 路径无效"); },
+            "catalog" => if !value.as_object().is_some_and(|c| ["order", "hidden", "hiddenColumns", "bottom", "presets"].iter().all(|k| c.get(*k).is_none_or(Value::is_array))) { return bad("目录设置格式无效"); },
             _ => return bad("未知设置项"),
         }
     }
@@ -262,6 +265,22 @@ async fn ordered_objects(State(s): St, Query(q): Query<ListQuery>, Json(body): J
     object_page(&s, q, &view)
 }
 
+#[derive(Deserialize)]
+struct UsageBody { key: String }
+
+/// Counts one use of an object (expand, copy name, copy structure); the catalog lists frequently used objects first.
+async fn record_usage(State(s): St, Json(body): Json<UsageBody>) -> ApiResult {
+    let db = s.db.lock().unwrap();
+    let known: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM object_tech WHERE key = ?)", [&body.key], |r| r.get(0)).map_err(fail)?;
+    if !known { return Err((StatusCode::NOT_FOUND, "对象不存在".into())); }
+    let count: i64 = db.query_row(&format!("INSERT INTO object_usage(key, count, last_used_at) VALUES (?1, 1, {NOW})
+        ON CONFLICT(key) DO UPDATE SET count = count + 1, last_used_at = excluded.last_used_at RETURNING count"), [&body.key], |r| r.get(0)).map_err(fail)?;
+    Ok(Json(json!({ "count": count })))
+}
+
+/// Default catalog order after pinned objects: most used first.
+const USAGE_ORDER: &str = "COALESCE((SELECT count FROM object_usage WHERE key = o.key), 0) DESC";
+
 fn object_page(s: &AppState, q: ListQuery, view: &CatalogView) -> ApiResult {
     let mut args: Vec<Box<dyn ToSql>> = Vec::new();
     let mut filter = object_filters(&q, "o", &view.hidden, &mut args);
@@ -273,7 +292,7 @@ fn object_page(s: &AppState, q: ListQuery, view: &CatalogView) -> ApiResult {
         "size-desc" => Some("json_extract(o.props, '$.size_bytes') DESC, o.name, o.key"),
         _ => None,
     };
-    let mut order = sort.unwrap_or("o.name, o.key").to_owned();
+    let mut order = sort.map_or_else(|| format!("{USAGE_ORDER}, o.name, o.key"), str::to_owned);
     // Quick-filter terms match object names; legacy field quick filters match field names.
     let terms = search_terms("", &q.terms)?;
     for term in &terms {
@@ -307,18 +326,20 @@ fn object_page(s: &AppState, q: ListQuery, view: &CatalogView) -> ApiResult {
         args.push(Box::new(like(term)));
         let n = args.len();
         args.push(Box::new(term.to_lowercase()));
-        order = format!("lower(o.name) <> ?{}, o.name LIKE ?{n} ESCAPE '\\' DESC, o.name, o.key", args.len());
+        // An exact name match stays first; usage then outranks how the name matches.
+        order = format!("lower(o.name) <> ?{}, {USAGE_ORDER}, o.name LIKE ?{n} ESCAPE '\\' DESC, o.name, o.key", args.len());
     }
     if !view.order.is_empty() {
         args.push(Box::new(json!(view.order).to_string()));
         // Keep the order in the request. Materialize the key lookup once for all matching rows.
         order = format!("COALESCE((WITH ranks AS MATERIALIZED (SELECT value, CAST(key AS INTEGER) AS pos FROM json_each(?{})) SELECT pos FROM ranks WHERE value = o.key LIMIT 1), 2147483647), {order}", args.len());
     }
+    if let Some(name_match) = name_first { order = format!("{name_match} DESC, {order}"); }
+    // Objects moved to the bottom come after every other object, search name matches included.
     if !view.bottom.is_empty() {
         args.push(Box::new(json!(view.bottom).to_string()));
         order = format!("COALESCE((WITH bottom AS MATERIALIZED (SELECT value, CAST(key AS INTEGER) + 1 AS pos FROM json_each(?{})) SELECT pos FROM bottom WHERE value = o.key LIMIT 1), 0), {order}", args.len());
     }
-    if let Some(name_match) = name_first { order = format!("{name_match} DESC, {order}"); }
     let refs: Vec<&dyn ToSql> = args.iter().map(|a| a.as_ref()).collect();
     let db = s.db.lock().unwrap();
     page(&db, &format!("o.key, o.scope, o.name, o.kind, o.comment, o.props, o.naming, o.is_deleted, o.synced_at, b.cn_name, b.description, COALESCE(b.layer, json_extract(o.naming, '$.layer')) AS layer, COALESCE(b.product, json_extract(o.naming, '$.product')) AS product, (SELECT COUNT(*) FROM column_tech c WHERE c.object_key = o.key AND c.is_deleted = 0) AS column_count, {matched} AS fields"),
@@ -481,5 +502,40 @@ mod tests {
         })).await.unwrap();
         assert_eq!(detail["columns"].as_array().unwrap().len(), 1);
         assert_eq!(detail["columns"][0]["key"], columns["rows"][0]["key"]);
+    }
+
+    /// Gives d.p.c a field named "b", so a search for "b" matches c by field and b by name.
+    fn db_insert_field(state: &Arc<AppState>) {
+        state.db.lock().unwrap().execute("INSERT INTO column_tech(key,object_key,name,ordinal,data_type,nullable,first_seen) VALUES ('d.p.c.b','d.p.c','b',1,'text',0,'x')", []).unwrap();
+    }
+
+    #[tokio::test]
+    async fn catalog_lists_used_objects_first_after_pinned_ones() {
+        let db = store::open(std::path::Path::new(":memory:")).unwrap();
+        db.execute_batch("
+            INSERT INTO object_tech(key,scope,name,kind,first_seen,synced_at) VALUES
+              ('d.p.a','d.p','a','table','x','x'), ('d.p.b','d.p','b','table','x','x'), ('d.p.c','d.p','c','table','x','x'), ('d.p.ab','d.p','ab','table','x','x');
+        ").unwrap();
+        let state = Arc::new(AppState {
+            db: db.into(), sync_lock: Default::default(), sample_lock: Default::default(), schedule_changed: Default::default(), data_dir: Default::default(),
+        });
+        let names = |q: &str, view: &CatalogView| {
+            let Json(page) = object_page(&state, ListQuery { scope: "d.p".into(), q: q.into(), ..Default::default() }, view).unwrap();
+            page["rows"].as_array().unwrap().iter().map(|row| row["name"].as_str().unwrap().to_owned()).collect::<Vec<_>>()
+        };
+        assert_eq!(names("", &CatalogView::default()), ["a", "ab", "b", "c"]);
+        for key in ["d.p.c", "d.p.c", "d.p.b", "d.p.ab"] {
+            let _ = record_usage(State(state.clone()), Json(UsageBody { key: key.into() })).await.unwrap();
+        }
+        assert!(record_usage(State(state.clone()), Json(UsageBody { key: "d.p.missing".into() })).await.is_err());
+        assert_eq!(names("", &CatalogView::default()), ["c", "ab", "b", "a"]);
+        // Pinned objects stay above used ones; bottom objects stay last.
+        assert_eq!(names("", &CatalogView { order: vec!["d.p.a".into()], bottom: vec!["d.p.c".into()], ..Default::default() }), ["a", "ab", "b", "c"]);
+        // Search: an exact name match first, then usage.
+        assert_eq!(names("a", &CatalogView::default()), ["a", "ab"]);
+        // Bottom objects stay last even when they match the search by name.
+        db_insert_field(&state);
+        assert_eq!(names("b", &CatalogView { bottom: vec!["d.p.b".into()], ..Default::default() }), ["ab", "c", "b"]);
+        assert_eq!(names("", &CatalogView { bottom: vec!["d.p.c".into(), "d.p.a".into()], ..Default::default() }), ["ab", "b", "c", "a"]);
     }
 }

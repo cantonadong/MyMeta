@@ -474,10 +474,48 @@ type St = State<Arc<AppState>>;
 #[serde(default)]
 pub struct GraphQuery { key: String, column: String, up: Option<usize>, down: Option<usize>, tmp: bool }
 
+/// Table-level edges from parsing plus manually added ones (`lineage_manual`, source "manual").
+/// Parsed lineage is rebuilt freely; manual edges live in their own table and are never touched by parsing or sync.
+pub const TABLE_EDGES: &str = "SELECT upstream, downstream, source FROM lineage WHERE upstream_column IS NULL UNION ALL SELECT upstream, downstream, 'manual' FROM lineage_manual";
+
 /// Table-level edges (any source), with the list of sources per edge.
 fn table_edges(db: &Connection) -> Vec<(String, String, String)> {
-    let mut stmt = db.prepare("SELECT upstream, downstream, group_concat(DISTINCT source) FROM lineage WHERE upstream_column IS NULL GROUP BY upstream, downstream").unwrap();
+    let mut stmt = db.prepare(&format!("SELECT upstream, downstream, group_concat(DISTINCT source) FROM ({TABLE_EDGES}) GROUP BY upstream, downstream")).unwrap();
     stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().flatten().collect()
+}
+
+#[derive(Deserialize)]
+pub struct ManualEdge { upstream: String, downstream: String, #[serde(default)] note: Option<String> }
+
+fn bad(message: &str) -> (axum::http::StatusCode, String) { (axum::http::StatusCode::BAD_REQUEST, message.into()) }
+
+/// Manually added edges touching one object.
+pub async fn manual_edges(State(s): St, Q(q): Q<GraphQuery>) -> ApiResult {
+    let db = s.db.lock().unwrap();
+    Ok(Json(json!(rows(&db, "SELECT m.upstream, m.downstream, m.note, m.created_at, u.name AS upstream_name, d.name AS downstream_name FROM lineage_manual m LEFT JOIN object_tech u ON u.key = m.upstream LEFT JOIN object_tech d ON d.key = m.downstream WHERE m.upstream = ?1 OR m.downstream = ?1 ORDER BY m.created_at DESC", &[&q.key])?)))
+}
+
+/// Adds a manual table-level edge; both ends must be catalog objects. Logged in the downstream object's change history.
+pub async fn add_manual_edge(State(s): St, Json(e): Json<ManualEdge>) -> ApiResult {
+    if e.upstream == e.downstream { return Err(bad("上游和下游不能是同一个对象")); }
+    let db = s.db.lock().unwrap();
+    for key in [&e.upstream, &e.downstream] {
+        let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM object_tech WHERE key = ?)", [key], |r| r.get(0)).map_err(fail)?;
+        if !exists { return Err(bad("对象不存在")); }
+    }
+    let note = e.note.as_deref().map(str::trim).filter(|n| !n.is_empty());
+    let added = db.execute(&format!("INSERT OR IGNORE INTO lineage_manual(upstream, downstream, note, created_at) VALUES (?1, ?2, ?3, {NOW})"), (&e.upstream, &e.downstream, note)).map_err(fail)?;
+    if added == 0 { return Err(bad("该血缘已存在")); }
+    manual::log(&db, "object", &e.downstream, "lineage", None, Some(&format!("+ {}", e.upstream))).map_err(fail)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+pub async fn remove_manual_edge(State(s): St, Json(e): Json<ManualEdge>) -> ApiResult {
+    let db = s.db.lock().unwrap();
+    let removed = db.execute("DELETE FROM lineage_manual WHERE upstream = ?1 AND downstream = ?2", (&e.upstream, &e.downstream)).map_err(fail)?;
+    if removed == 0 { return Err(bad("该血缘不存在")); }
+    manual::log(&db, "object", &e.downstream, "lineage", Some(&format!("- {}", e.upstream)), None).map_err(fail)?;
+    Ok(Json(json!({ "ok": true })))
 }
 
 pub fn node_info(db: &Connection, keys: &[(String, i64)]) -> Vec<Value> {
@@ -624,6 +662,35 @@ mod tests {
 
     fn ctx(columns: &HashMap<String, Vec<String>>) -> Ctx<'_> { Ctx { database: "db", schema: "public", redshift: true, columns } }
     fn cols(list: &[(&str, &[&str])]) -> HashMap<String, Vec<String>> { list.iter().map(|(k, c)| (format!("db.public.{k}"), c.iter().map(|s| s.to_string()).collect())).collect() }
+
+    #[tokio::test]
+    async fn manual_edges_join_the_graph_and_survive_reparsing() {
+        let db = store::open(std::path::Path::new(":memory:")).unwrap();
+        db.execute_batch("INSERT INTO object_tech(key,scope,name,kind,first_seen,synced_at) VALUES
+            ('d.p.a','d.p','a','table','x','x'), ('d.p.b','d.p','b','table','x','x'), ('d.p.v','d.p','v','view','x','x');").unwrap();
+        store_analysis(&db, "view", "d.p.v", &Analysis { edges: BTreeSet::from([("d.p.a".into(), "d.p.v".into())]), ..Default::default() }).unwrap();
+        let s = Arc::new(AppState { db: db.into(), sync_lock: Default::default(), sample_lock: Default::default(), schedule_changed: Default::default(), data_dir: Default::default() });
+        let edge = |up: &str, down: &str| Json(ManualEdge { upstream: up.into(), downstream: down.into(), note: Some(" ".into()) });
+        add_manual_edge(State(s.clone()), edge("d.p.b", "d.p.a")).await.unwrap();
+        assert!(add_manual_edge(State(s.clone()), edge("d.p.b", "d.p.a")).await.is_err(), "duplicate");
+        assert!(add_manual_edge(State(s.clone()), edge("d.p.a", "d.p.a")).await.is_err(), "self edge");
+        assert!(add_manual_edge(State(s.clone()), edge("d.p.missing", "d.p.a")).await.is_err(), "unknown object");
+        // Re-parsing the view replaces parsed rows only.
+        store_analysis(&s.db.lock().unwrap(), "view", "d.p.v", &Analysis { edges: BTreeSet::from([("d.p.a".into(), "d.p.v".into())]), ..Default::default() }).unwrap();
+        let graph_query = || Q(GraphQuery { key: "d.p.v".into(), ..Default::default() });
+        let Json(g) = graph(State(s.clone()), graph_query()).await.unwrap();
+        let edges: Vec<_> = g["edges"].as_array().unwrap().iter().map(|e| (e["from"].as_str().unwrap(), e["to"].as_str().unwrap(), e["sources"].as_str().unwrap())).collect();
+        assert_eq!(edges, [("d.p.a", "d.p.v", "view"), ("d.p.b", "d.p.a", "manual")]);
+        let Json(listed) = manual_edges(State(s.clone()), Q(GraphQuery { key: "d.p.a".into(), ..Default::default() })).await.unwrap();
+        assert_eq!(listed[0]["upstream_name"], "b");
+        assert!(listed[0]["note"].is_null());
+        remove_manual_edge(State(s.clone()), edge("d.p.b", "d.p.a")).await.unwrap();
+        assert!(remove_manual_edge(State(s.clone()), edge("d.p.b", "d.p.a")).await.is_err());
+        let Json(g) = graph(State(s.clone()), graph_query()).await.unwrap();
+        assert_eq!(g["edges"].as_array().unwrap().len(), 1);
+        let logged: i64 = s.db.lock().unwrap().query_row("SELECT COUNT(*) FROM change_log WHERE key = 'd.p.a' AND field = 'lineage' AND source = 'manual'", [], |r| r.get(0)).unwrap();
+        assert_eq!(logged, 2);
+    }
 
     #[test]
     fn splits_and_strips_comments() {

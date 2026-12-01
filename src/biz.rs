@@ -43,7 +43,7 @@ pub async fn object(State(s): St, Query(q): Query<ObjectQuery>) -> ApiResult {
     let rules = rows(&db, "SELECT * FROM rule WHERE target_key = ?1 OR substr(target_key, 1, length(?2)) = ?2 ORDER BY target_key, kind, id", &[&q.key, &prefix])?;
     let freshness = rows(&db, &format!("SELECT f.*, f.max_date < date('now', '-1 day') AS delayed, date('now', '-1 day') AS expected FROM freshness f WHERE key = ?"), &[&q.key])?.pop();
     let refreshed_by = rows(&db, "SELECT DISTINCT l.source, l.origin, n.name, n.info FROM lineage l LEFT JOIN node n ON n.key = l.origin WHERE l.downstream = ? AND l.upstream_column IS NULL AND l.source IN ('script', 'mybi_task')", &[&q.key])?;
-    let counts = rows(&db, "SELECT (SELECT COUNT(DISTINCT upstream) FROM lineage WHERE downstream = ?1) AS upstream, (SELECT COUNT(DISTINCT downstream) FROM lineage WHERE upstream = ?1) AS downstream, (SELECT COUNT(*) FROM relation WHERE (left_key = ?1 OR right_key = ?1) AND status = 'confirmed') AS relations", &[&q.key])?.pop();
+    let counts = rows(&db, "SELECT (SELECT COUNT(DISTINCT upstream) FROM (SELECT upstream FROM lineage WHERE downstream = ?1 UNION ALL SELECT upstream FROM lineage_manual WHERE downstream = ?1)) AS upstream, (SELECT COUNT(DISTINCT downstream) FROM (SELECT downstream FROM lineage WHERE upstream = ?1 UNION ALL SELECT downstream FROM lineage_manual WHERE upstream = ?1)) AS downstream, (SELECT COUNT(*) FROM relation WHERE (left_key = ?1 OR right_key = ?1) AND status = 'confirmed') AS relations", &[&q.key])?.pop();
     let guessed_date = date_column(&db, &q.key);
     Ok(Json(json!({ "object": object, "biz": biz, "columns": columns, "rules": rules, "freshness": freshness, "date_column": guessed_date, "refreshed_by": refreshed_by, "counts": counts })))
 }
@@ -160,6 +160,26 @@ fn recent_table_sample(db: &Connection, key: &str) -> rusqlite::Result<bool> {
         [key], |row| row.get(0))
 }
 
+/// Column used to read the newest row as samples: `created_at` first, then the manual date column,
+/// then well-known date names (`date`, `dt`, … any type, since `dt` is often text or yyyymmdd numbers),
+/// then names ending in `_date` / `_dt` / `_day`, then date-typed `*_at` / `*_time` / `*_ts`, then any date / timestamp column.
+fn sample_order_column(db: &Connection, key: &str) -> Option<String> {
+    let mut stmt = db.prepare("SELECT name, lower(data_type) FROM column_tech WHERE object_key = ? AND is_deleted = 0 ORDER BY ordinal").ok()?;
+    let columns: Vec<(String, String)> = stmt.query_map([key], |r| Ok((r.get(0)?, r.get(1)?))).ok()?.flatten().collect();
+    let manual: Option<String> = db.query_row("SELECT date_column FROM object_biz WHERE key = ?", [key], |r| r.get(0)).optional().ok().flatten().flatten();
+    let dated = |t: &str| t.contains("date") || t.contains("time");
+    let rank = |name: &str, t: &str| -> Option<usize> {
+        let lower = name.to_lowercase();
+        if lower == "created_at" { return Some(0); }
+        if manual.as_deref() == Some(name) { return Some(1); }
+        if let Some(i) = DATE_NAMES.iter().position(|n| *n == lower) { return Some(10 + i); }
+        if ["_date", "_dt", "_day"].iter().any(|s| lower.ends_with(s)) { return Some(100); }
+        if dated(t) && ["_at", "_time", "_ts"].iter().any(|s| lower.ends_with(s)) { return Some(200); }
+        dated(t).then_some(300)
+    };
+    columns.iter().filter_map(|(name, t)| rank(name, t).map(|r| (r, name))).min_by_key(|(r, _)| *r).map(|(_, name)| name.clone())
+}
+
 pub async fn table_samples(State(s): St, Json(body): Json<TableSampleQuery>) -> ApiResult {
     let _reading = s.sample_lock.read().await;
     let (name, date, fields) = {
@@ -171,7 +191,8 @@ pub async fn table_samples(State(s): St, Json(body): Json<TableSampleQuery>) -> 
             .optional().map_err(fail)?.ok_or((StatusCode::NOT_FOUND, "对象不存在".into()))?;
         let fields = rows(&db, "SELECT c.key, c.name, b.sample FROM column_tech c LEFT JOIN column_biz b ON b.key = c.key
             WHERE c.object_key = ? AND c.is_deleted = 0 AND COALESCE(b.is_sensitive, 0) = 0 ORDER BY c.ordinal", &[&body.key])?;
-        let date = date_column(&db, &body.key).filter(|name| fields.iter().any(|field| field["name"].as_str() == Some(name.as_str())));
+        // The sort column may be a sensitive field: it orders the query but its value is not saved.
+        let date = sample_order_column(&db, &body.key);
         (name, date, fields)
     };
     if fields.is_empty() { return Ok(Json(json!({ "updated": 0 }))); }
@@ -254,7 +275,7 @@ pub fn migrate(db: &Connection, from: &str, to: &str) -> rusqlite::Result<()> {
     db.execute("DELETE FROM object_biz WHERE key = ?2 AND EXISTS (SELECT 1 FROM object_biz WHERE key = ?1)", (from, to))?;
     db.execute("UPDATE object_biz SET key = ?2 WHERE key = ?1", (from, to))?;
     db.execute("DELETE FROM column_biz WHERE substr(key, 1, length(?2)) = ?2 AND EXISTS (SELECT 1 FROM column_biz o WHERE o.key = ?1 || substr(column_biz.key, length(?2) + 1))", (&old_prefix, &new_prefix))?;
-    for (table, column) in [("column_biz", "key"), ("rule", "target_key"), ("relation", "left_key"), ("relation", "right_key"), ("flow_step", "object_key"), ("metric", "object_key")] {
+    for (table, column) in [("column_biz", "key"), ("rule", "target_key"), ("relation", "left_key"), ("relation", "right_key"), ("flow_step", "object_key"), ("metric", "object_key"), ("lineage_manual", "upstream"), ("lineage_manual", "downstream")] {
         db.execute(&format!("UPDATE OR IGNORE {table} SET {column} = {}", swap.replace("{c}", column)), args)?;
     }
     for (table, column) in [("relation", "key_pairs"), ("metric", "used_by")] {
@@ -337,6 +358,26 @@ mod tests {
         assert!(!recent_table_sample(&db, "d.s.events").unwrap());
         assert_eq!(save_table_samples(&mut db, "d.s.events", &[json!({"key":"d.s.events.a","sample":"latest"})], [Some("latest".into())]).unwrap(), 0);
         assert!(recent_table_sample(&db, "d.s.events").unwrap());
+    }
+
+    #[test]
+    fn samples_sort_by_created_at_then_date_like_columns() {
+        let db = crate::store::open(std::path::Path::new(":memory:")).unwrap();
+        let pick = |columns: &[(&str, &str)]| {
+            db.execute("DELETE FROM column_tech", []).unwrap();
+            for (i, (name, t)) in columns.iter().enumerate() {
+                db.execute("INSERT INTO column_tech(key,object_key,name,ordinal,data_type,nullable,first_seen) VALUES (?1,'d.s.t',?2,?3,?4,1,'x')", (format!("d.s.t.{name}"), name, i, t)).unwrap();
+            }
+            sample_order_column(&db, "d.s.t")
+        };
+        assert_eq!(pick(&[("dt", "date"), ("created_at", "timestamp")]).as_deref(), Some("created_at"));
+        assert_eq!(pick(&[("event_time", "timestamp"), ("dt", "character varying(10)")]).as_deref(), Some("dt"));
+        assert_eq!(pick(&[("uid", "integer"), ("install_dt", "integer")]).as_deref(), Some("install_dt"));
+        assert_eq!(pick(&[("login_at", "character varying"), ("login_ts", "timestamp")]).as_deref(), Some("login_ts"));
+        assert_eq!(pick(&[("uid", "integer"), ("first_seen", "timestamp without time zone")]).as_deref(), Some("first_seen"));
+        assert_eq!(pick(&[("uid", "integer"), ("name", "text")]), None);
+        db.execute("INSERT INTO object_biz(key, date_column) VALUES ('d.s.t', 'biz_day')", []).unwrap();
+        assert_eq!(pick(&[("dt", "date"), ("biz_day", "date")]).as_deref(), Some("biz_day"));
     }
 
     #[test]

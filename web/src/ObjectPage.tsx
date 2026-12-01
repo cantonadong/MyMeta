@@ -7,7 +7,7 @@ import { Icon } from './Icon';
 import { t } from './i18n';
 import { Pagination } from './Pagination';
 import { RelationList } from './Relations';
-import { Field, Graph, Modal, Tabs, usePaged } from './ui';
+import { Field, Graph, Modal, ObjectPicker, Tabs, usePaged } from './ui';
 
 const LAYERS = ['dim', 'dtl', 'fct', 'tpc', 'app', 'tmp'];
 const BIZ_FIELDS = ['cn_name', 'description', 'product', 'layer', 'grain', 'primary_key', 'source_tables', 'refresh_method', 'maintainer', 'is_temporary', 'date_column'] as const;
@@ -185,16 +185,16 @@ function ColumnModal({ column, rules, onClose, onSaved }: { column: any; rules: 
     </div>
     <div className="card-heading"><h3>{t('字段规则')}</h3><button disabled={busy} onClick={loadSample}>{t('采样 Top 20')}</button></div>
     {sample && <div className="sample-box">
-      <p className="source-hint">{t('勾选要导入为有效值的取值：')}</p>
+      <p className="source-hint">{t('勾选要导入为枚举值的取值：')}</p>
       <div className="sample-list">{sample.map((v, i) => <label key={i} className="check"><input type="checkbox" checked={v.checked} onChange={e => setSample(sample.map((x, j) => j === i ? { ...x, checked: e.target.checked } : x))} />{v.value ?? 'NULL'}<small>{number(v.count)}</small></label>)}</div>
-      <div className="report-actions"><button onClick={() => setSample(null)}>{t('取消')}</button><button disabled={busy || !sample.some(v => v.checked)} onClick={importSample}>{t('导入为有效值')}</button></div>
+      <div className="report-actions"><button onClick={() => setSample(null)}>{t('取消')}</button><button disabled={busy || !sample.some(v => v.checked)} onClick={importSample}>{t('导入为枚举值')}</button></div>
     </div>}
     <RuleEditor target={column.key} rules={rules} onChanged={onSaved} kinds={['valid', 'invalid', 'filter', 'note']} />
   </Modal>;
 }
 
 /** List + add form for rules of one target (object or column). */
-export function RuleEditor({ target, rules, onChanged, kinds }: { target: string; rules: any[]; onChanged: () => void; kinds: string[] }) {
+export function RuleEditor({ target, rules, onChanged, kinds, onAdded }: { target: string; rules: any[]; onChanged: () => void; kinds: string[]; onAdded?: () => void }) {
   const [items, setItems] = useState(rules);
   useEffect(() => setItems(rules), [rules]);
   const [form, setForm] = useState({ kind: kinds[0], value: '', condition: '', note: '' });
@@ -202,7 +202,7 @@ export function RuleEditor({ target, rules, onChanged, kinds }: { target: string
   const [saving, setSaving] = useState(false);
   const reset = () => { setEditing(undefined); setForm({ kind: form.kind, value: '', condition: '', note: '' }); };
   const save = async () => {
-    if (form.kind === 'filter' && !form.condition.trim()) { toast(t('必加过滤需要填写 SQL 条件')); return; }
+    if (form.kind === 'filter' && !form.condition.trim()) { toast(t('限定条件需要填写 SQL 条件')); return; }
     if ((form.kind === 'valid' || form.kind === 'invalid') && !form.value.trim() && !form.condition.trim()) { toast(t('请填写取值或 SQL 条件')); return; }
     if (form.kind === 'note' && !form.note.trim()) { toast(t('请填写说明')); return; }
     const rule = { id: editing, target_key: target, ...form };
@@ -210,6 +210,7 @@ export function RuleEditor({ target, rules, onChanged, kinds }: { target: string
     try {
       const { id } = await post('/api/m/rule', rule, 'PUT');
       setItems(current => editing === undefined ? [...current, { ...rule, id }] : current.map(item => item.id === id ? { ...rule, id } : item));
+      if (editing === undefined) onAdded?.();
       reset();
       onChanged();
     }
@@ -252,7 +253,7 @@ function Rules({ detail, reload, version }: { detail: Detail; reload: () => void
   return <>
     <section className="settings-card">
       <h3>{t('表级规则')}</h3>
-      <p className="source-hint">{t('必加过滤以 SQL 条件片段保存，会自动带入标准取数 SQL；注意事项用于去重方式、币种换算、已知数据问题等。')}</p>
+      <p className="source-hint">{t('限定条件以 SQL 条件片段保存，会自动带入标准取数 SQL；注意事项用于去重方式、币种换算、已知数据问题等。')}</p>
       <RuleEditor target={key} rules={tableRules} onChanged={reload} kinds={['filter', 'note']} />
     </section>
     <section className="settings-card">
@@ -274,18 +275,55 @@ function Rules({ detail, reload, version }: { detail: Detail; reload: () => void
   </>;
 }
 
+type ManualEdge = { upstream: string; downstream: string; note: string | null; created_at: string; upstream_name: string | null; downstream_name: string | null };
+
 function ObjectLineage({ objectKey, columns }: { objectKey: string; columns: any[] }) {
   const [column, setColumn] = useState('');
-  const graph = useApi<{ nodes: any[]; edges: any[]; truncated: boolean; column_edges: any[] }>(`/api/lineage/graph?key=${encodeURIComponent(objectKey)}&up=2&down=2&column=${encodeURIComponent(column)}`);
+  const [version, setVersion] = useState(0);
+  const [selectedKey, setSelectedKey] = useState(objectKey);
+  const [adding, setAdding] = useState<'up' | 'down'>();
+  useEffect(() => setSelectedKey(objectKey), [objectKey]);
+  const graph = useApi<{ nodes: any[]; edges: any[]; truncated: boolean; column_edges: any[] }>(`/api/lineage/graph?key=${encodeURIComponent(objectKey)}&up=2&down=2&column=${encodeURIComponent(column)}`, version);
+  const manual = useApi<ManualEdge[]>('/api/lineage/manual?key=' + encodeURIComponent(selectedKey), version);
+  const selected = graph.data?.nodes.find(node => node.key === selectedKey);
+  const selectedName = selected?.name ?? selectedKey.split('.').pop();
+  const changed = () => setVersion(value => value + 1);
+  const remove = async (edge: ManualEdge) => {
+    try {
+      await post('/api/lineage/manual', { upstream: edge.upstream, downstream: edge.downstream }, 'DELETE');
+      toast(t('已删除'));
+      changed();
+    } catch (error) { toast((error as Error).message); }
+  };
   return <>
     <div className="toolbar-row">
-      <span className="source-hint">{t('上下游各展开 2 层；完整分析请打开血缘页。')}</span>
+      <span className="source-hint">{t('上下游各展开 2 层；单击选中对象，双击打开；完整分析请打开血缘页。')}</span>
       <button onClick={() => go('lineage?key=' + encodeURIComponent(objectKey))}>{t('打开血缘页')}</button>
+    </div>
+    <div className="toolbar-row lineage-selection">
+      <span>{t('已选对象')}：<strong title={selectedKey}>{selectedName}</strong></span>
+      <button disabled={!!selected?.external} title={selected?.external ? t('只能给已同步的对象添加血缘') : undefined} onClick={() => setAdding('up')}>{t('添加上游')}</button>
+      <button disabled={!!selected?.external} title={selected?.external ? t('只能给已同步的对象添加血缘') : undefined} onClick={() => setAdding('down')}>{t('添加下游')}</button>
     </div>
     <section className="settings-card">
       {graph.error ? <p role="alert" className="source-error">{graph.error}</p> : graph.loading && !graph.data ? <p className="source-hint">{t('加载中…')}</p>
-        : <Graph nodes={graph.data?.nodes || []} edges={graph.data?.edges || []} center={objectKey} onOpen={n => !n.external && go('object?key=' + encodeURIComponent(n.key) + '&tab=lineage')} />}
+        : <Graph nodes={graph.data?.nodes || []} edges={graph.data?.edges || []} center={objectKey} selected={selectedKey} onSelect={node => setSelectedKey(node.key)}
+          onOpen={n => !n.external && go('object?key=' + encodeURIComponent(n.key) + '&tab=lineage')} />}
     </section>
+    {(manual.data?.length ?? 0) > 0 && <section className="settings-card">
+      <div className="card-heading"><h3>{t('手工血缘')} · {selectedName}</h3></div>
+      <table className="reports-table">
+        <thead><tr><th>{t('上游')}</th><th>{t('下游')}</th><th>{t('备注')}</th><th>{t('添加时间 (UTC)')}</th><th /></tr></thead>
+        <tbody>{manual.data!.map(edge => <tr key={edge.upstream + '>' + edge.downstream}>
+          <td title={edge.upstream}>{edge.upstream_name ?? edge.upstream}</td>
+          <td title={edge.downstream}>{edge.downstream_name ?? edge.downstream}</td>
+          <td title={edge.note ?? ''}>{edge.note ?? '—'}</td>
+          <td>{utc(edge.created_at)}</td>
+          <td><button className="report-delete" onClick={() => remove(edge)}>{t('删除')}</button></td>
+        </tr>)}</tbody>
+      </table>
+    </section>}
+    {adding && <AddLineage objectKey={selectedKey} name={selectedName ?? ''} direction={adding} onClose={() => setAdding(undefined)} onAdded={() => { setAdding(undefined); changed(); }} />}
     <section className="settings-card">
       <div className="card-heading"><h3>{t('字段级血缘')}</h3>
         <select value={column} onChange={e => setColumn(e.target.value)} aria-label={t('字段')}><option value="">{t('选择字段')}</option>{columns.filter(c => !c.is_deleted).map(c => <option key={c.name} value={c.name}>{c.name}</option>)}</select>
@@ -299,6 +337,32 @@ function ObjectLineage({ objectKey, columns }: { objectKey: string; columns: any
       </table>}
     </section>
   </>;
+}
+
+/** Adds a manual table-level edge between the selected object and a picked catalog object. */
+function AddLineage({ objectKey, name, direction, onClose, onAdded }: { objectKey: string; name: string; direction: 'up' | 'down'; onClose: () => void; onAdded: () => void }) {
+  const [other, setOther] = useState('');
+  const [note, setNote] = useState('');
+  const [busy, setBusy] = useState(false);
+  const title = t(direction === 'up' ? '添加上游' : '添加下游') + ' · ' + name;
+  const save = async () => {
+    if (!other || busy) return;
+    setBusy(true);
+    try {
+      const [upstream, downstream] = direction === 'up' ? [other, objectKey] : [objectKey, other];
+      await post('/api/lineage/manual', { upstream, downstream, note });
+      toast(t('已添加'));
+      onAdded();
+    } catch (error) { toast((error as Error).message); }
+    finally { setBusy(false); }
+  };
+  return <Modal title={title} onClose={onClose} actions={<><button onClick={onClose}>{t('取消')}</button>
+    <button type="submit" form="add-lineage" className="primary" disabled={!other || busy}>{t('添加')}</button></>}>
+    <form id="add-lineage" onSubmit={event => { event.preventDefault(); void save(); }}>
+      <Field label={t(direction === 'up' ? '上游对象' : '下游对象')}><ObjectPicker value={other} onChange={setOther} includeTmp /></Field>
+      <Field label={t('备注')}><input value={note} maxLength={200} onChange={event => setNote(event.target.value)} /></Field>
+    </form>
+  </Modal>;
 }
 
 function History({ objectKey }: { objectKey: string }) {
