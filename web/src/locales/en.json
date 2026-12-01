@@ -555,5 +555,18 @@
   "搜索关键词不能超过 64 个": "Search can include up to 64 keywords",
   "调整对象顺序": "Reorder object",
   "拖拽调整顺序，也可用方向键移动": "Drag to reorder or use the Up and Down arrow keys",
-  "对象排序列表过长": "The object order list is too long"
+  "对象排序列表过长": "The object order list is too long",
+  "分组统计": "Group values",
+  "按行数降序，仅显示前 {0} 个值。": "Sorted by row count; only the top {0} values are shown.",
+  "共 {0} 个值，按行数降序。": "{0} values, sorted by row count.",
+  "勾选或点击行选择，Shift 连选，拖动框选（按住 Ctrl 追加）。": "Tick or click rows to select, Shift+click for a range, drag to box-select (hold Ctrl to add).",
+  "数量": "Count",
+  "（空字符串）": "(empty string)",
+  "已选 {0} 个值": "{0} values selected",
+  "全选本页": "Select this page",
+  "清空选择":"Clear selection",
+  "添加到{0}": "Add to {0}",
+  "耗时 {0} 秒": "{0}s elapsed",
+  "查询中… 已耗时 {0} 秒": "Querying… {0}s elapsed",
+  "所选值都已是{0}":"All selected values are already in {0}"
 }

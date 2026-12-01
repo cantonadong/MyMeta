@@ -133,14 +133,15 @@ pub async fn sql_template(State(s): St, Query(q): Query<KeyQuery>) -> ApiResult 
 #[derive(Deserialize)]
 pub struct SampleBody { key: String, n: Option<u32> }
 
-/// Top-N values of a column (F3.1), for importing valid values after manual confirmation.
+/// Top-N values of a column (F3.1) by GROUP BY, for importing valid values after manual confirmation.
+/// Runs up to 10 minutes; closing the page drops the request and its connection.
 pub async fn sample(State(s): St, Json(body): Json<SampleBody>) -> ApiResult {
     let column = body.key.rsplit_once('.').map(|(_, c)| c.to_owned()).ok_or_else(|| bad("字段键无效"))?;
     let object = body.key[..body.key.len() - column.len() - 1].to_owned();
     let (session, profile, _) = sync::connect_key(&s, &body.key).await.map_err(bad)?;
     let n = body.n.unwrap_or(20).clamp(1, 200);
     let (table, _) = quoted(&object);
-    let timeout = if profile.redshift { "SET statement_timeout TO 60000" } else { "SET statement_timeout = 60000" };
+    let timeout = if profile.redshift { "SET statement_timeout TO 600000" } else { "SET statement_timeout = 600000" };
     session.client.simple_query(timeout).await.map_err(|e| bad(myquery_core::db::error(e)))?;
     let sql = format!("SELECT CAST({col} AS VARCHAR(500)), COUNT(*) FROM {table} GROUP BY 1 ORDER BY 2 DESC LIMIT {n}", col = identifier(&column));
     let messages = session.client.simple_query(&sql).await.map_err(|e| bad(myquery_core::db::error(e)))?;

@@ -1,6 +1,10 @@
 /* Tokens and patterns follow MyBI docs/ui-guidelines.md. */
 :root{--ui-accent:#5264f6;--ui-text:#64728a;--ui-border:#dce3ed;--ui-hover:#eef0ff;--ui-radius:5px;font-family:Inter,"Segoe UI",sans-serif;font-size:12px;color:#202738;background:#f4f6fa}
-*{box-sizing:border-box}body{margin:0}button,input,select,textarea{font:inherit}button{cursor:pointer}button:disabled{cursor:default;opacity:.5}
+*{box-sizing:border-box}body{margin:0}
+/* Project rule: no interface text (pages, dialogs, toasts) can be selected by dragging or Ctrl+A; only editable fields,
+   plus anything given .selectable on purpose. Content meant to be taken out has a 复制 button instead. */
+body,dialog{user-select:none;-webkit-user-select:none}
+:is(input,textarea,[contenteditable="true"],.selectable){user-select:text;-webkit-user-select:text}button,input,select,textarea{font:inherit}button{cursor:pointer}button:disabled{cursor:default;opacity:.5}
 :focus-visible{outline:2px solid var(--ui-accent);outline-offset:2px}
 button{padding:5px 10px;border:1px solid var(--ui-border);border-radius:var(--ui-radius);background:#fff;color:#182339;white-space:nowrap}button:hover:not(:disabled){border-color:#aebbf2}
 .primary{display:inline-flex;align-items:center;gap:6px;padding:6px 10px;border:0;border-radius:6px;background:var(--ui-accent);color:#fff;font-weight:650}
@@ -68,6 +72,12 @@ code{font:11px Consolas,ui-monospace,monospace;color:#344372}
 .graph-clickable{cursor:pointer}.graph-clickable:hover rect,.graph-clickable:focus rect{stroke:var(--ui-accent)}.graph-node:focus{outline:none}
 .graph-name{font-size:12px;fill:#182339}.graph-meta{font-size:10px;fill:#8997ad}.graph-edge{fill:none;stroke:#aebbf2;stroke-width:1.4}.graph-edge-label{font-size:10px;fill:var(--ui-text);text-anchor:middle}
 .sample-box{margin:8px 0;padding:10px;border:1px solid var(--ui-border);border-radius:7px;background:#f8f9fb}.sample-list{display:flex;flex-wrap:wrap;gap:6px 14px;margin:8px 0}.sample-list small{color:#8997ad;margin-left:4px}
+.group-values{position:relative;touch-action:none}
+.group-table{margin-top:8px}.group-table th.group-check{width:40px}.group-table .group-check{padding:0 12px;text-overflow:clip;vertical-align:middle}.group-table .group-check input{display:block}.group-table .group-count{width:140px;text-align:right}
+.group-table tbody tr{height:40px}.group-table tbody tr[data-index]{cursor:pointer}.group-table tbody tr[data-index]:hover td{background:var(--ui-hover)}
+.group-table tbody tr[aria-selected=true] td{background:#dfe3ff}
+.group-marquee{position:absolute;border:1px solid var(--ui-accent);background:rgb(82 100 246 / 12%);pointer-events:none}
+.group-actions{align-items:center;justify-content:flex-end}.group-actions .source-hint{margin:0 auto 0 0}
 .rule-add{display:flex;align-items:center;gap:8px;margin-top:10px}
 .rule-add-form{display:flex;flex-direction:column;gap:8px;margin-top:8px}.rule-add-form :is(input,textarea){width:100%;box-sizing:border-box}
 .rule-add-form .report-actions{justify-content:flex-end;align-items:center}.rule-add-form .source-hint{margin:0 auto 0 0}
@@ -97,9 +107,7 @@ code{font:11px Consolas,ui-monospace,monospace;color:#344372}
 .catalog-cn{display:block;font-size:inherit;font-weight:400;overflow:hidden;text-overflow:ellipsis}
 .catalog-object-name{display:flex;align-items:center;gap:4px}
 .catalog-object-name .report-name{min-width:0}
-/* Box selection from empty space copies table names; page text is not selectable so the drag never selects text. */
-.catalog-page{user-select:none}
-.catalog-page :is(input,textarea,[contenteditable="true"]),.catalog-page dialog{user-select:text}
+/* Box selection from empty space copies table names; page text is not selectable (global rule above). */
 .catalog-marquee{position:fixed;z-index:20;border:1px solid var(--ui-accent);background:rgb(82 100 246 / 12%);pointer-events:none}
 .catalog-table>tbody>tr>td[data-marquee],.catalog-table>tbody>tr[data-object-key]:hover>td[data-marquee],.catalog-table>thead th[data-marquee]{background:#dfe3ff}
 .catalog-name-label{display:flex;align-items:center;flex:0 1 var(--catalog-name-width,auto);min-width:0;overflow:hidden}

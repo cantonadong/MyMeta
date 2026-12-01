@@ -122,7 +122,7 @@ function Overview({ detail, reload }: { detail: Detail; reload: () => void }) {
         <dt>{t('上下游')}</dt><dd>{t('上游 {0} · 下游 {1} · 关联 {2}', detail.counts?.upstream ?? 0, detail.counts?.downstream ?? 0, detail.counts?.relations ?? 0)}</dd>
         {props.map(([k, v]) => <Fragment key={k}><dt>{label(k)}</dt><dd className={k === 'indexes' ? 'pre' : ''}>{propValue(k, v)}</dd></Fragment>)}
       </dl>
-      {object.definition && <><h3 className="section-heading">{t('定义 SQL')}</h3><pre className="sql-block">{object.definition}</pre></>}
+      {object.definition && <><div className="card-heading"><h3 className="section-heading">{t('定义 SQL')}</h3><button onClick={() => navigator.clipboard.writeText(object.definition).then(() => toast(t('已复制')), () => toast(t('复制失败')))}>{t('复制')}</button></div><pre className="sql-block">{object.definition}</pre></>}
     </section>
   </>;
 }

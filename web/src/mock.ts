@@ -101,7 +101,10 @@ export async function mockApi(path: string, init: RequestInit | undefined, mode:
     catalogRules = catalogRules.filter(rule => rule.id !== Number(route.split('/').pop()));
     return { ok: true };
   }
-  if (route === '/api/sample') return [{ value: 'US', count: 120345 }, { value: 'GB', count: 40211 }, { value: null, count: 12 }];
+  if (route === '/api/sample') {
+    const codes = ['US', 'GB', 'DE', 'FR', 'JP', 'CN', 'KR', 'BR', 'CA', 'AU', 'NZ', 'IN', 'MX', 'ES', 'IT', 'NL', 'SE', 'NO', 'PL', 'TR', 'test', ''];
+    return [...codes.map((value, index) => ({ value, count: Math.round(120345 / (index + 1) ** 1.4) })), { value: null, count: 12 }];
+  }
   if (route === '/api/table-samples') {
     const { key, skip_recent } = JSON.parse(String(init?.body));
     if (skip_recent && sampledTables.has(key)) return { updated: 0, skipped: true };

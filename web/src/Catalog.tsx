@@ -6,6 +6,7 @@ import { t } from './i18n';
 import { RuleEditor } from './ObjectPage';
 import { Field, Modal } from './ui';
 import { Icon } from './Icon';
+import { Pagination } from './Pagination';
 import { CatalogFilters, defaultFilters, fieldNotes, matchingObjects, ruleValues, moveObject, parseQuickFilters, QuickFilters, readLegacyQuickFilters, searchPattern, tableStructureTsv } from './catalogPreferences';
 
 type OrderGroup = 'order' | 'bottom';
@@ -368,6 +369,7 @@ function CatalogResults({ path, expanded, root, order, moveToTop, hidden, showHi
   const [retry, setRetry] = useState(0);
   const [expandedRows, setExpandedRows] = useState<Record<string, boolean>>({});
   const [ruleTarget, setRuleTarget] = useState<RuleTarget>();
+  const [groupTarget, setGroupTarget] = useState<RuleTarget>();
   const [ruleVersions, setRuleVersions] = useState<Record<string, number>>({});
   const displayKey = `${displayVersion}:${showHidden}`;
   // The field column appears only when some loaded object matched by field name.
@@ -560,7 +562,7 @@ function CatalogResults({ path, expanded, root, order, moveToTop, hidden, showHi
         finishDrag();
       }}>
         <TableState columns={showFields ? 6 : 5} loading={loading} error={error || undefined} empty={!rows.length} />
-        {rows.map((row, index) => <CatalogObject key={row.key} row={row} showFields={showFields} expanded={expandedRows[row.key] ?? expanded} openRules={setRuleTarget} version={ruleVersions[row.key] ?? 0} batchSampleVersion={sampleVersions[row.key] ?? 0}
+        {rows.map((row, index) => <CatalogObject key={row.key} row={row} showFields={showFields} expanded={expandedRows[row.key] ?? expanded} openRules={setRuleTarget} openGroup={setGroupTarget} version={ruleVersions[row.key] ?? 0} batchSampleVersion={sampleVersions[row.key] ?? 0}
             onToggle={() => {
               if (!(expandedRows[row.key] ?? expanded)) recordUsage(row.key);
               setExpandedRows(current => ({ ...current, [row.key]: !(current[row.key] ?? expanded) }));
@@ -591,6 +593,7 @@ function CatalogResults({ path, expanded, root, order, moveToTop, hidden, showHi
       {error && <button onClick={() => { setError(''); setLoading(true); setRetry(n => n + 1); }}>{t('重试')}</button>}
     </div>
     {ruleTarget && <CatalogRules target={ruleTarget} onClose={() => setRuleTarget(undefined)} onChanged={() => setRuleVersions(versions => ({ ...versions, [ruleTarget.objectKey]: (versions[ruleTarget.objectKey] ?? 0) + 1 }))} />}
+    {groupTarget && <GroupValues target={groupTarget} onClose={() => setGroupTarget(undefined)} onChanged={() => setRuleVersions(versions => ({ ...versions, [groupTarget.objectKey]: (versions[groupTarget.objectKey] ?? 0) + 1 }))} />}
   </>;
 }
 
@@ -739,9 +742,9 @@ function marked(text: string, pattern?: RegExp) {
   return pattern ? text.split(pattern).map((part, index) => index % 2 ? <mark className="catalog-match" key={index}>{part}</mark> : part) : text;
 }
 
-function CatalogObject({ row, showFields, expanded, openRules, version, batchSampleVersion, onToggle, orderHandle, dropSide, onTop, hidden, onHide, hiddenColumns, showHidden, toggleHiddenColumn, bottom, onBottom, onCopyName, onCopyStructure, batch, highlight }: {
+function CatalogObject({ row, showFields, expanded, openRules, openGroup, version, batchSampleVersion, onToggle, orderHandle, dropSide, onTop, hidden, onHide, hiddenColumns, showHidden, toggleHiddenColumn, bottom, onBottom, onCopyName, onCopyStructure, batch, highlight }: {
   row: ObjectRow; showFields: boolean; expanded: boolean;
-  openRules: (target: RuleTarget) => void; version: number; batchSampleVersion: number; onToggle: () => void;
+  openRules: (target: RuleTarget) => void; openGroup: (target: RuleTarget) => void; version: number; batchSampleVersion: number; onToggle: () => void;
   orderHandle: React.ReactNode; dropSide?: 'before' | 'after';
   onTop: () => void;
   hidden: boolean; onHide: () => void;
@@ -818,7 +821,7 @@ function CatalogObject({ row, showFields, expanded, openRules, version, batchSam
         </button>} />
         <tbody>
           <TableState columns={6} loading={detail.loading} error={detail.error} empty={!columns.length} />
-          {columns.map(column => <CatalogColumn key={column.key} row={column} parent={row.key} nested highlight={highlight} sampleVersion={sampleVersion + batchSampleVersion} openRules={openRules} rules={detail.data?.rules.filter(rule => rule.target_key === column.key)}
+          {columns.map(column => <CatalogColumn key={column.key} row={column} parent={row.key} nested highlight={highlight} sampleVersion={sampleVersion + batchSampleVersion} openRules={openRules} openGroup={openGroup} rules={detail.data?.rules.filter(rule => rule.target_key === column.key)}
             hidden={hiddenColumns.has(column.key)} onHide={() => toggleHiddenColumn(column.key)} />)}
         </tbody>
         <tfoot><tr><td colSpan={5}>{t('对象规则')}</td><RulesCell rules={detail.data?.rules.filter(rule => rule.target_key === row.key)} onClick={() => openRules({ objectKey: row.key, key: row.key, name: row.name })} /></tr></tfoot>
@@ -827,12 +830,16 @@ function CatalogObject({ row, showFields, expanded, openRules, version, batchSam
   </>;
 }
 
-function CatalogColumn({ row, parent, nested, openRules, rules, highlight, sampleVersion, hidden, onHide }: { row: ColumnRow; parent: string; nested?: boolean; openRules: (target: RuleTarget) => void; rules?: Rule[]; highlight?: RegExp; sampleVersion?: number; hidden?: boolean; onHide?: () => void }) {
+function CatalogColumn({ row, parent, nested, openRules, openGroup, rules, highlight, sampleVersion, hidden, onHide }: { row: ColumnRow; parent: string; nested?: boolean; openRules: (target: RuleTarget) => void; openGroup?: (target: RuleTarget) => void; rules?: Rule[]; highlight?: RegExp; sampleVersion?: number; hidden?: boolean; onHide?: () => void }) {
   const hideLabel = t(hidden ? '取消隐藏' : '隐藏');
   return <tr className={[row.is_deleted ? 'row-deleted' : '', hidden ? 'catalog-hidden' : ''].join(' ')}>
     {!nested && <td><button className="report-name" title={row.object_name} onClick={() => openObject(parent, 'columns')}>{row.object_name}</button></td>}
     <td title={row.name} data-copy={row.name}><div className="catalog-field-name">
       <span className="catalog-field-label">{marked(row.name, highlight)}</span>{row.is_deleted ? <span className="tag tag-danger">{t('已删除')}</span> : null}
+      {openGroup && !row.is_deleted && <button type="button" className="catalog-field-action icon-button" title={t('分组统计')} aria-label={t('分组统计') + ' · ' + row.name}
+        onClick={() => openGroup({ objectKey: parent, key: row.key, name: row.name })}>
+        <Icon name="bar" />
+      </button>}
       {onHide && <button type="button" className="catalog-field-action icon-button" title={hideLabel} aria-label={hideLabel + ' · ' + row.name} onClick={onHide}>
         <Icon name={hidden ? 'view' : 'view-off'} />
       </button>}
@@ -845,6 +852,164 @@ function CatalogColumn({ row, parent, nested, openRules, rules, highlight, sampl
 }
 
 const ruleNames = () => ({ valid: t('枚举值'), invalid: t('过滤值'), filter: t('限定条件') });
+
+/** Most values one GROUP BY reads (the server caps /api/sample at 200). */
+const GROUP_LIMIT = 200;
+type GroupValue = { value: string | null; count: number | null };
+
+/**
+ * GROUP BY one field as a two-column table (value, row count descending), 10 rows a page. Rows are ticked one by one
+ * (Shift for a range), by dragging a box over them (Ctrl / Shift keeps the earlier ticks) or a whole page from the
+ * header box; ticks on other pages are kept. Ticked values are added as 枚举值 or 过滤值; NULL is stored as the value NULL.
+ */
+function GroupValues({ target, onClose, onChanged }: { target: RuleTarget; onClose: () => void; onChanged: () => void }) {
+  const [version, setVersion] = useState(0);
+  const detail = useApi<CatalogDetail>('/api/object?key=' + encodeURIComponent(target.objectKey), version);
+  const [values, setValues] = useState<GroupValue[]>();
+  const [error, setError] = useState('');
+  const [selected, setSelected] = useState<Set<number>>(new Set());
+  const [box, setBox] = useState<Box>();
+  const [saving, setSaving] = useState(false);
+  const [page, setPage] = useState(0);
+  const list = useRef<HTMLDivElement>(null);
+  const drag = useRef<{ x: number; y: number; base: Set<number>; moved: boolean; pointer: number }>();
+  const skipClick = useRef(false);
+  const anchor = useRef<number>();
+  // Seconds the GROUP BY has run; ticks while it runs and stays as the final duration.
+  const [elapsed, setElapsed] = useState(0);
+  useEffect(() => {
+    let live = true;
+    const started = Date.now();
+    const tick = () => setElapsed(Math.floor((Date.now() - started) / 1000));
+    const timer = window.setInterval(tick, 1000);
+    const finish = () => { window.clearInterval(timer); setElapsed((Date.now() - started) / 1000); };
+    // Closing the dialog aborts the request, so the server drops the query instead of running it up to 10 minutes.
+    const abort = new AbortController();
+    api<GroupValue[]>('/api/sample', { method: 'POST', body: JSON.stringify({ key: target.key, n: GROUP_LIMIT }), signal: abort.signal })
+      .then(rows => { if (live) { finish(); setValues(rows); } }, (failure: Error) => { if (live) { finish(); setError(failure.message); } });
+    return () => { live = false; window.clearInterval(timer); abort.abort(); };
+  }, [target.key]);
+  const duration = t('耗时 {0} 秒', elapsed < 10 && elapsed % 1 ? elapsed.toFixed(1) : Math.round(elapsed));
+  const ruleValue = (item: GroupValue) => item.value ?? 'NULL';
+  const kinds = new Map<string, Set<string>>();
+  for (const rule of detail.data?.rules ?? []) {
+    if (rule.target_key !== target.key || (rule.kind !== 'valid' && rule.kind !== 'invalid') || rule.value == null) continue;
+    kinds.set(rule.value, (kinds.get(rule.value) ?? new Set()).add(rule.kind));
+  }
+  const names = ruleNames();
+  // The header box ticks or clears only the rows on this page.
+  const pageIndexes = (values ?? []).slice(page * 10, page * 10 + 10).map((_, offset) => page * 10 + offset);
+  const pageTicked = pageIndexes.filter(index => selected.has(index)).length;
+  // Position inside the table wrapper, so the drawn box and the rows share one coordinate space.
+  const point = (event: React.PointerEvent) => {
+    const bounds = list.current!.getBoundingClientRect();
+    return { x: event.clientX - bounds.left, y: event.clientY - bounds.top };
+  };
+  const onPointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
+    skipClick.current = false;
+    if (event.button !== 0 || !values?.length || (event.target as Element).closest('thead')) return;
+    event.preventDefault();
+    const { x, y } = point(event);
+    drag.current = { x, y, base: event.ctrlKey || event.metaKey || event.shiftKey ? new Set(selected) : new Set(), moved: false, pointer: event.pointerId };
+  };
+  const onPointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
+    const current = drag.current;
+    if (!current || !list.current) return;
+    const { x, y } = point(event);
+    if (!current.moved && Math.abs(x - current.x) <= 4 && Math.abs(y - current.y) <= 4) return;
+    if (!current.moved) { current.moved = true; list.current.setPointerCapture(current.pointer); }
+    const area = { left: Math.min(x, current.x), top: Math.min(y, current.y), width: Math.abs(x - current.x), height: Math.abs(y - current.y) };
+    setBox(area);
+    // A row is ticked when the box overlaps it vertically, wherever the box is horizontally.
+    const origin = list.current.getBoundingClientRect().top;
+    const next = new Set(current.base);
+    list.current.querySelectorAll<HTMLElement>('tr[data-index]').forEach(row => {
+      const bounds = row.getBoundingClientRect();
+      if (bounds.top - origin < area.top + area.height && bounds.bottom - origin > area.top) next.add(Number(row.dataset.index));
+    });
+    setSelected(next);
+  };
+  const onPointerUp = () => {
+    if (drag.current?.moved) skipClick.current = true;
+    drag.current = undefined;
+    setBox(undefined);
+  };
+  const pick = (index: number, range: boolean) => {
+    if (skipClick.current) { skipClick.current = false; return; }
+    setSelected(current => {
+      const next = new Set(current);
+      if (range && anchor.current !== undefined) {
+        for (let i = Math.min(anchor.current, index); i <= Math.max(anchor.current, index); i++) next.add(i);
+      } else if (!next.delete(index)) next.add(index);
+      return next;
+    });
+    if (!range) anchor.current = index;
+  };
+  const add = async (kind: 'valid' | 'invalid') => {
+    const fresh = [...new Set([...selected].sort((a, b) => a - b).map(index => ruleValue(values![index])))].filter(value => !kinds.get(value)?.has(kind));
+    if (!fresh.length) { toast(t('所选值都已是{0}', names[kind])); return; }
+    setSaving(true);
+    let added = 0;
+    try {
+      for (const value of fresh) { await post('/api/m/rule', { target_key: target.key, kind, value }, 'PUT'); added++; }
+      toast(t('已添加 {0} 条', added));
+      setSelected(new Set());
+    } catch (failure) { toast((failure as Error).message); }
+    finally {
+      setSaving(false);
+      if (added) { setVersion(v => v + 1); onChanged(); recordUsage(target.objectKey); }
+    }
+  };
+  return <Modal wide title={target.name + ' · ' + t('分组统计')} onClose={onClose} actions={<button onClick={onClose}>{t('关闭')}</button>}>
+    {error && <p role="alert" className="source-error">{error} · {duration}</p>}
+    {!values && !error && <p className="source-hint" aria-live="polite">{t('查询中… 已耗时 {0} 秒', elapsed)}</p>}
+    {values && <>
+      <p className="source-hint">{values.length >= GROUP_LIMIT ? t('按行数降序，仅显示前 {0} 个值。', GROUP_LIMIT) : t('共 {0} 个值，按行数降序。', values.length)}
+        {' '}{t('勾选或点击行选择，Shift 连选，拖动框选（按住 Ctrl 追加）。')} · {duration}</p>
+      <div ref={list} className="group-values" onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerUp} onPointerCancel={onPointerUp}>
+        <table className="reports-table group-table">
+          <thead><tr>
+            <th className="group-check"><input type="checkbox" aria-label={t('全选本页')} disabled={saving || !pageIndexes.length}
+              checked={pageTicked === pageIndexes.length && pageTicked > 0}
+              ref={input => { if (input) input.indeterminate = pageTicked > 0 && pageTicked < pageIndexes.length; }}
+              onChange={event => setSelected(current => {
+                const next = new Set(current);
+                for (const index of pageIndexes) { if (event.target.checked) next.add(index); else next.delete(index); }
+                return next;
+              })} /></th>
+            <th>{target.name}</th><th className="group-count">{t('数量')}</th>
+          </tr></thead>
+          <tbody>
+            <TableState columns={3} loading={false} empty={!values.length} />
+            {values.slice(page * 10, page * 10 + 10).map((item, offset) => {
+              const index = page * 10 + offset;
+              const ruleKinds = kinds.get(ruleValue(item));
+              return <tr key={index} data-index={index} aria-selected={selected.has(index)} onClick={event => pick(index, event.shiftKey)}>
+                <td className="group-check"><input type="checkbox" checked={selected.has(index)} aria-label={ruleValue(item)} onChange={() => {}} /></td>
+                <td title={ruleValue(item)} data-copy={ruleValue(item)}>
+                  <span className={item.value === null ? 'inherited' : ''}>{item.value === '' ? <span className="inherited">{t('（空字符串）')}</span> : ruleValue(item)}</span>
+                  {ruleKinds?.has('valid') && <span className="tag tag-ok">{names.valid}</span>}
+                  {ruleKinds?.has('invalid') && <span className="tag tag-warn">{names.invalid}</span>}
+                </td>
+                <td className="group-count">{number(item.count)}</td>
+              </tr>;
+            })}
+            {/* Blank rows keep every page 10 rows tall, so the table and pager never move. */}
+            {values.length > 0 && Array.from({ length: 10 - pageIndexes.length }, (_, offset) => <tr key={'blank' + offset} className="group-blank" aria-hidden="true"><td colSpan={3} /></tr>)}
+          </tbody>
+        </table>
+        {box && <div className="group-marquee" style={box} />}
+      </div>
+      <Pagination page={page} total={values.length} onChange={setPage} />
+      <div className="report-actions group-actions">
+        <span className="source-hint">{t('已选 {0} 个值', selected.size)}</span>
+        <button type="button" disabled={saving || !selected.size} onClick={() => setSelected(new Set())}>{t('清空选择')}</button>
+        <button type="button" disabled={saving || !selected.size} onClick={() => void add('invalid')}>{t('添加到{0}', names.invalid)}</button>
+        <button type="button" className="primary" disabled={saving || !selected.size} onClick={() => void add('valid')}>{t('添加到{0}', names.valid)}</button>
+      </div>
+    </>}
+  </Modal>;
+}
 
 /** 注意事项 of a field: read-only, generated from its rules. */
 function FieldNotesCell({ rules, notes }: { rules: Rule[]; notes?: string | null }) {
