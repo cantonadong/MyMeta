@@ -10,7 +10,7 @@ import { usePaged } from './ui';
 type Scope = { profile: string; schema: string; display_name?: string };
 type Folder = { path: string; database: string; schema: string };
 
-const SECTIONS: [string, string][] = [['sync', '同步'], ['naming', '命名规则'], ['scripts', '脚本与 MyBI'], ['jobs', '定时检查'], ['cleanup', '临时对象清理'], ['data', '导入导出'], ['ui', '界面']];
+const SECTIONS: [string, string][] = [['sync', '同步'], ['naming', '命名规则'], ['scripts', '脚本与 MyBI'], ['jobs', '定时检查'], ['cleanup', '临时对象清理'], ['data', '导入导出'], ['cloud', '云同步'], ['ui', '界面']];
 const toLines = (map: Record<string, string>) => Object.entries(map || {}).map(([k, v]) => `${k}=${v}`).join('\n');
 const fromLines = (text: string) => Object.fromEntries(text.split('\n').map(l => l.split('=').map(s => s.trim())).filter(p => p.length === 2 && p[0] && p[1]));
 
@@ -109,6 +109,8 @@ export function SettingsPage() {
 
       <DataCard hidden={active !== 'data'} />
 
+      <CloudCard hidden={active !== 'cloud'} />
+
       <section id="settings-ui" className="settings-card" hidden={active !== 'ui'}>
         <h3>{t('界面')}</h3>
         <label className="setting-row">{t('语言')}<select value={language} onChange={event => setLanguage(event.target.value as Language)}>
@@ -169,6 +171,48 @@ function Cleanup({ config, onSaved, hidden }: { config: any; onSaved: () => void
       </tbody>
     </table>
     <Pagination page={page} total={total} onChange={setPage} />
+  </section>;
+}
+
+type CloudStatus = { url: string; user: string; has_password: boolean; enabled: boolean; interval_minutes: number; last_at: string; last_result: string; last_error: string; running: boolean };
+
+function CloudCard({ hidden }: { hidden: boolean }) {
+  const [version, setVersion] = useState(0);
+  const status = useApi<CloudStatus>('/api/cloud', version);
+  const [form, setForm] = useState<{ url: string; user: string; password: string; enabled: boolean; interval: string }>();
+  const [busy, setBusy] = useState('');
+  useEffect(() => {
+    if (status.data) setForm({ url: status.data.url || 'https://', user: status.data.user, password: '', enabled: status.data.enabled, interval: String(status.data.interval_minutes) });
+  }, [status.data]);
+  if (!form) return <section id="settings-cloud" className="settings-card" hidden={hidden}><p className="source-hint">{status.error || t('加载中…')}</p></section>;
+  const set = (change: Partial<typeof form>) => setForm({ ...form, ...change });
+  const run = async (name: string, action: () => Promise<string>) => {
+    setBusy(name);
+    try { toast(await action()); setVersion(v => v + 1); } catch (e) { toast((e as Error).message); } finally { setBusy(''); }
+  };
+  const save = () => run('save', async () => {
+    const minutes = Number(form.interval);
+    if (!Number.isInteger(minutes) || minutes < 1 || minutes > 1440) throw new Error(t('同步间隔需在 1–1440 分钟之间'));
+    await post('/api/cloud', { url: form.url.trim(), user: form.user.trim(), password: form.password, enabled: form.enabled, interval_minutes: minutes }, 'PUT');
+    return t('设置已保存');
+  });
+  const syncNow = () => run('sync', async () => t((await post<{ result?: string }>('/api/cloud/sync')).result ?? ''));
+  const last = status.data;
+  return <section id="settings-cloud" className="settings-card" hidden={hidden}>
+    <h3>{t('云同步')}</h3>
+    <p className="source-hint">{t('通过 WebDAV 在多台电脑之间双向同步全部人工维护内容和设置（与导出的 JSON 相同，不含数据库密码和界面语言）。只有一边修改时以修改的一边为准；两边都修改时以本机为准，原云端版本保存在云端历史中。首次同步时如果云端已有数据，以云端为准，本机先自动备份。每次上传在云端 MyMeta/history 留一份历史，保留最近 48 份。')}</p>
+    <label className="setting-row">{t('WebDAV 地址')}<input className="path-input" value={form.url} onChange={e => set({ url: e.target.value })} placeholder="https://…/dav/" /></label>
+    <label className="setting-row">{t('账号')}<input value={form.user} onChange={e => set({ user: e.target.value })} autoComplete="off" /></label>
+    <label className="setting-row">{t('密码')}<input type="password" value={form.password} onChange={e => set({ password: e.target.value })} autoComplete="new-password"
+      placeholder={last?.has_password ? t('留空沿用已保存的密码') : ''} /></label>
+    <label className="check"><input type="checkbox" checked={form.enabled} onChange={e => set({ enabled: e.target.checked })} />{t('自动同步')}</label>
+    <label className="setting-row">{t('自动同步间隔（分钟）')}<input type="number" min={1} max={1440} value={form.interval} onChange={e => set({ interval: e.target.value })} /></label>
+    <div className="settings-actions report-actions">
+      <button className="primary" disabled={!!busy} onClick={save}>{busy === 'save' ? <><span className="busy-spinner" />{t('验证中…')}</> : t('验证并保存')}</button>
+      <button disabled={!!busy || !last?.has_password || last.running} onClick={syncNow}>{busy === 'sync' || last?.running ? <><span className="busy-spinner" />{t('同步中…')}</> : t('立即同步')}</button>
+    </div>
+    {last?.last_at && <p className="source-hint">{t('上次同步：{0} UTC', last.last_at.replace('T', ' ').replace('Z', ''))} · {last.last_error ? <span className="source-error">{t(last.last_error)}</span> : t(last.last_result)}</p>}
+    <p className="source-hint">{t('密码用 Windows 当前用户加密后保存在本机，不会同步到云端。')}</p>
   </section>;
 }
 

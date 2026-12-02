@@ -1,4 +1,4 @@
-use crate::{AppState, biz, jobs, lineage, manual, naming, store::{self, NOW}, sync::{self, Scope}, transfer};
+use crate::{AppState, biz, cloud, jobs, lineage, manual, naming, store::{self, NOW}, sync::{self, Scope}, transfer};
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
@@ -20,6 +20,8 @@ pub fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/connections", get(connections))
         .route("/api/settings", get(get_settings).put(put_settings))
+        .route("/api/cloud", get(cloud::status).put(cloud::configure))
+        .route("/api/cloud/sync", post(cloud::sync_now))
         .route("/api/sync", post(run_sync))
         .route("/api/sync/status", get(sync_status))
         .route("/api/sync/runs", get(sync_runs))

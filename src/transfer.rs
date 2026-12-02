@@ -47,7 +47,7 @@ pub async fn export_zip(State(s): St) -> Result<Response, Error> {
     Ok(download(bytes, "application/zip", &format!("mymeta-{}.zip", date(&db))))
 }
 
-fn json_value(db: &Connection) -> Result<Value, Error> {
+pub fn json_value(db: &Connection) -> Result<Value, Error> {
     let mut tables = Map::new();
     for table in TABLES { tables.insert(table.into(), json!(rows(db, &format!("SELECT * FROM {table}"), &[])?)); }
     let settings: Map<String, Value> = SETTINGS.iter().filter_map(|k| store::setting(db, k).map(|v| (k.to_string(), v))).collect();
@@ -104,7 +104,7 @@ pub async fn import(State(s): St, body: Bytes) -> ApiResult {
 }
 
 /// Replaces all manual content with the file's content (restore semantics).
-fn restore_json(tx: &Connection, body: &Value) -> Result<Map<String, Value>, Error> {
+pub fn restore_json(tx: &Connection, body: &Value) -> Result<Map<String, Value>, Error> {
     let mut counts = Map::new();
     for table in TABLES {
         // Files from before a table existed (e.g. object_usage) leave that table as it is.

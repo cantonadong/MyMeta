@@ -16,8 +16,27 @@ pub fn password(profile: &str) -> Result<String, String> {
     stored.get(profile).cloned().ok_or_else(|| format!("MyQuery 中没有连接“{profile}”的密码"))
 }
 
+/// Encrypts for the current Windows user (DPAPI), e.g. the WebDAV password kept in settings.
 #[cfg(windows)]
-fn unprotect(data: &[u8]) -> Result<Vec<u8>, String> {
+pub fn protect(data: &[u8]) -> Result<Vec<u8>, String> {
+    use windows_sys::Win32::{
+        Foundation::LocalFree,
+        Security::Cryptography::{CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData},
+    };
+    let input = CRYPT_INTEGER_BLOB { cbData: data.len().try_into().map_err(|_| "Data too large")?, pbData: data.as_ptr().cast_mut() };
+    let mut output = CRYPT_INTEGER_BLOB::default();
+    unsafe {
+        if CryptProtectData(&input, std::ptr::null(), std::ptr::null(), std::ptr::null(), std::ptr::null(), CRYPTPROTECT_UI_FORBIDDEN, &mut output) == 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        let result = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
+        LocalFree(output.pbData.cast());
+        Ok(result)
+    }
+}
+
+#[cfg(windows)]
+pub fn unprotect(data: &[u8]) -> Result<Vec<u8>, String> {
     use windows_sys::Win32::{
         Foundation::LocalFree,
         Security::Cryptography::{CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptUnprotectData},
@@ -38,6 +57,11 @@ fn unprotect(data: &[u8]) -> Result<Vec<u8>, String> {
 
 // shortcut: V1 is Windows-only; V2 (Linux server) will read credentials from server config instead.
 #[cfg(not(windows))]
-fn unprotect(_: &[u8]) -> Result<Vec<u8>, String> {
+pub fn unprotect(_: &[u8]) -> Result<Vec<u8>, String> {
+    Err("Password store is only available on Windows".into())
+}
+
+#[cfg(not(windows))]
+pub fn protect(_: &[u8]) -> Result<Vec<u8>, String> {
     Err("Password store is only available on Windows".into())
 }

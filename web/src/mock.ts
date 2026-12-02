@@ -149,6 +149,7 @@ export async function mockApi(path: string, init: RequestInit | undefined, mode:
       { profile: 'ProdDB', schema: 'public', label: 'proddb.public', connection_found: true, last_run: run(7, 'proddb.public'), counts: { objects: 2203, columns: 16707 } },
       { profile: 'NKReportR', schema: 'public', label: 'nkreportr.public', connection_found: true, last_run: run(8, 'nkreportr.public', { status: 'error', error: 'password authentication failed for user "nkreportr"', summary: null }), counts: { objects: 158, columns: 1235 } },
     ].map(scope => ({ ...scope, display_name: settings.scopes.find(item => item.profile === scope.profile && item.schema === scope.schema)?.display_name })) };
+    case '/api/cloud': return { url: 'https://example.com/dav/', user: 'demo', has_password: true, enabled: true, interval_minutes: 30, last_at: '2026-12-02T01:00:00Z', last_result: '已上传到云端', last_error: '', running: false };
     case '/api/sync/runs': return page(empty ? [] : [run(8, 'nkreportr.public', { status: 'error', error: 'password authentication failed', summary: null }), run(7, 'proddb.public'), run(2, 'nkreportr.public', { trigger: 'startup', baseline: 1 }), run(1, 'proddb.public', { trigger: 'startup', baseline: 1 })]);
     case '/api/objects': {
       const rows = objects.filter(o => (params.get('tmp') === 'true' || !o.name.includes('_cd_tmp_')) && (params.get('deleted') === 'true' || !o.is_deleted));

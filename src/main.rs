@@ -3,6 +3,7 @@
 mod api;
 mod biz;
 mod catalog;
+mod cloud;
 mod jobs;
 mod lineage;
 mod manual;

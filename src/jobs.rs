@@ -121,6 +121,7 @@ pub async fn scheduler(state: Arc<AppState>) {
         if let Some(time) = cleanup_time && due(&state.db.lock().unwrap(), "cleanup", &time) {
             match cleanup(&state, false).await { Ok(r) => println!("cleanup: {r}"), Err(e) => eprintln!("cleanup failed: {e}") }
         }
+        crate::cloud::due(&state).await;
         tokio::time::sleep(Duration::from_secs(60)).await;
     }
 }
