@@ -71,11 +71,12 @@ export async function mockApi(path: string, init: RequestInit | undefined, mode:
   const words = (terms: string[]) => terms.flatMap(term => term.toLowerCase().split(/\s+/)).filter(Boolean);
   const termWords = words(JSON.parse(params.get('terms') || '[]') as string[]);
   const queryWords = words([params.get('q') || '']);
+  const withComment = (name: string, comment: string | null) => params.get('no_comments') ? name : name + ' ' + (comment ?? '');
   const has = (name: string, list: string[]) => list.every(term => name.toLowerCase().includes(term));
-  // Objects match the keyword by name or by one of their fields; column rows match by field name.
-  const matchedColumns = (key: string) => columns.filter(c => c.object_key === key && !c.is_deleted && has(c.name, queryWords)).map(c => c.name);
-  const matches = (row: { key: string; name: string }) => has(row.name, termWords) &&
-    (has(row.name, queryWords) || (route === '/api/objects' && matchedColumns(row.key).length > 0));
+  // Objects match the keyword by name or comment, or by one of their fields; column rows match by field name or comment.
+  const matchedColumns = (key: string) => columns.filter(c => c.object_key === key && !c.is_deleted && has(withComment(c.name, c.comment), queryWords)).map(c => c.name);
+  const matches = (row: { key: string; name: string; comment: string | null }) => has(row.name, termWords) &&
+    (has(withComment(row.name, row.comment), queryWords) || (route === '/api/objects' && matchedColumns(row.key).length > 0));
   const catalogPage = <T extends { scope: string; kind: string; key: string; name: string; comment: string | null; object_key?: string }>(rows: T[]) => {
     const filtered = empty ? [] : rows.filter(row =>
       (!params.get('scope') || row.scope === params.get('scope')) &&

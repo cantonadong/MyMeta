@@ -112,6 +112,7 @@ code{font:11px Consolas,ui-monospace,monospace;color:#344372}
 .catalog-table>tbody>tr>td[data-marquee],.catalog-table>tbody>tr[data-object-key]:hover>td[data-marquee],.catalog-table>thead th[data-marquee]{background:#dfe3ff}
 .catalog-name-label{display:flex;align-items:center;flex:0 1 var(--catalog-name-width,auto);min-width:0;overflow:hidden}
 .catalog-name-label .tag{flex-shrink:0}
+.catalog-hidden-fields{display:inline-flex;flex-shrink:0;margin:2px 0 0 6px;color:var(--ui-accent)}.catalog-hidden-fields svg{width:14px;height:14px}
 .catalog-object-name .catalog-top{margin-inline-start:4px}
 .catalog-row-action.icon-button{opacity:0;flex-shrink:0;width:22px;height:22px;padding:3px}
 .catalog-row-action svg{width:14px;height:14px}

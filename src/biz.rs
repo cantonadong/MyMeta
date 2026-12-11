@@ -32,7 +32,7 @@ pub fn date_column(db: &Connection, key: &str) -> Option<String> {
 pub async fn object(State(s): St, Query(q): Query<ObjectQuery>) -> ApiResult {
     let terms = search_terms(&q.q, &q.terms)?;
     let mut args: Vec<Box<dyn ToSql>> = vec![Box::new(q.key.clone())];
-    let filter = column_search(&terms, &mut args);
+    let filter = column_search(&terms, true, &mut args);
     let active = if terms.is_empty() { "" } else { " AND c.is_deleted = 0" };
     let refs: Vec<&dyn ToSql> = args.iter().map(|arg| arg.as_ref()).collect();
     let db = s.db.lock().unwrap();

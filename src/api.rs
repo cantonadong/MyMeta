@@ -188,7 +188,7 @@ async fn sync_status(State(s): St) -> ApiResult {
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
-struct ListQuery { q: String, terms: String, fields: String, scope: String, kind: String, product: String, layer: String, status: String, key: String, run: Option<i64>, tmp: bool, deleted: bool, page: i64, sort: String }
+struct ListQuery { q: String, no_comments: bool, terms: String, fields: String, scope: String, kind: String, product: String, layer: String, status: String, key: String, run: Option<i64>, tmp: bool, deleted: bool, page: i64, sort: String }
 
 pub(crate) fn search_terms(text: &str, preset: &str) -> Result<Vec<String>, (StatusCode, String)> {
     let terms: Vec<String> = if preset.is_empty() { Vec::new() } else {
@@ -204,12 +204,17 @@ pub(crate) fn search_terms(text: &str, preset: &str) -> Result<Vec<String>, (Sta
     Ok(keywords)
 }
 
-pub(crate) fn column_search(terms: &[String], args: &mut Vec<Box<dyn ToSql>>) -> String {
+/// A field matches by name, and with `comments` also by its shown comment (manual meaning, else the database comment).
+fn column_like(n: usize, comments: bool) -> String {
+    if !comments { return format!(" AND c.name LIKE ?{n} ESCAPE '\\'"); }
+    format!(" AND (c.name LIKE ?{n} ESCAPE '\\' OR COALESCE((SELECT meaning FROM column_biz WHERE key = c.key), c.comment, '') LIKE ?{n} ESCAPE '\\')")
+}
+
+pub(crate) fn column_search(terms: &[String], comments: bool, args: &mut Vec<Box<dyn ToSql>>) -> String {
     let mut filter = String::new();
     for term in terms {
         args.push(Box::new(like(term)));
-        let n = args.len();
-        filter.push_str(&format!(" AND c.name LIKE ?{n} ESCAPE '\\'"));
+        filter.push_str(&column_like(args.len(), comments));
     }
     filter
 }
@@ -303,11 +308,11 @@ fn object_page(s: &AppState, q: ListQuery, view: &CatalogView) -> ApiResult {
         filter.push_str(&format!(" AND o.name LIKE ?{n} ESCAPE '\\'"));
     }
     let field_terms = search_terms("", &q.fields)?;
-    let field_filter = column_search(&field_terms, &mut args);
+    let field_filter = column_search(&field_terms, !q.no_comments, &mut args);
     let matched_fields = |condition: &str| format!("(SELECT group_concat(name, ', ') FROM (SELECT c.name FROM column_tech c WHERE c.object_key = o.key AND c.is_deleted = 0{field_filter}{condition} ORDER BY c.ordinal))");
     if !field_terms.is_empty() { filter.push_str(&format!(" AND EXISTS (SELECT 1 FROM column_tech c WHERE c.object_key = o.key AND c.is_deleted = 0{field_filter})")); }
     let mut matched = if field_terms.is_empty() { "NULL".to_owned() } else { matched_fields("") };
-    // The search box matches the object name, or one field name containing every keyword.
+    // The search box matches the object name or comment, or one field whose name or comment contains every keyword.
     let keywords = search_terms(&q.q, "")?;
     let mut name_first = None;
     if !keywords.is_empty() {
@@ -316,8 +321,10 @@ fn object_page(s: &AppState, q: ListQuery, view: &CatalogView) -> ApiResult {
         for keyword in &keywords {
             args.push(Box::new(like(keyword)));
             let n = args.len();
-            name_match.push(format!("o.name LIKE ?{n} ESCAPE '\\'"));
-            column_match.push_str(&format!(" AND c.name LIKE ?{n} ESCAPE '\\'"));
+            name_match.push(if q.no_comments { format!("o.name LIKE ?{n} ESCAPE '\\'") } else {
+                format!("(o.name LIKE ?{n} ESCAPE '\\' OR COALESCE(b.description, o.comment, '') LIKE ?{n} ESCAPE '\\' OR COALESCE(b.cn_name, '') LIKE ?{n} ESCAPE '\\')")
+            });
+            column_match.push_str(&column_like(n, !q.no_comments));
         }
         let name_match = format!("({})", name_match.join(" AND "));
         filter.push_str(&format!(" AND ({name_match} OR EXISTS (SELECT 1 FROM column_tech c WHERE c.object_key = o.key AND c.is_deleted = 0{field_filter}{column_match}))"));
@@ -363,7 +370,7 @@ fn column_page(s: &AppState, q: ListQuery, hidden: &[String]) -> ApiResult {
     if !q.deleted { filter.push_str(" AND c.is_deleted = 0"); }
     let mut order = "c.name, o.name, c.key".to_owned();
     let terms = search_terms(&q.q, &q.terms)?;
-    filter.push_str(&column_search(&terms, &mut args));
+    filter.push_str(&column_search(&terms, !q.no_comments, &mut args));
     if let Some(term) = terms.last() {
         args.push(Box::new(term.to_lowercase()));
         order = format!("lower(c.name) <> ?{}, c.name, o.name, c.key", args.len());
@@ -487,9 +494,17 @@ mod tests {
             let spec = crate::manual::SPECS.iter().find(|spec| spec.table == "object_biz").unwrap();
             crate::manual::upsert(&db, spec, json!({"key": "demo.public.z_target", "description": ""}).as_object().unwrap()).unwrap();
         }
+        assert_eq!(object_page(&state, query("database", ""), &CatalogView::default()).unwrap().0["total"], 0);
+        state.db.lock().unwrap().execute("UPDATE column_tech SET comment = 'field remark' WHERE key = 'demo.public.z_target.extra'", []).unwrap();
+        let Json(by_comment) = object_page(&state, query("remark", ""), &CatalogView::default()).unwrap();
+        assert_eq!(by_comment["rows"][0]["fields"], "extra");
+        assert_eq!(object_page(&state, ListQuery { no_comments: true, ..query("remark", "") }, &CatalogView::default()).unwrap().0["total"], 0);
         let Json(cleared) = object_page(&state, query("z_target", ""), &CatalogView::default()).unwrap();
         assert_eq!(cleared["rows"][0]["description"], "");
         assert_eq!(cleared["rows"][0]["comment"], "database comment");
+        state.db.lock().unwrap().execute("UPDATE object_biz SET description = 'sales report' WHERE key = 'demo.public.z_target'", []).unwrap();
+        assert_eq!(object_page(&state, query("sales", ""), &CatalogView::default()).unwrap().0["total"], 1);
+        assert_eq!(object_page(&state, ListQuery { no_comments: true, ..query("sales", "") }, &CatalogView::default()).unwrap().0["total"], 0);
         let Json(table_only) = column_page(&state, query("z_target", ""), &[]).unwrap();
         assert_eq!(table_only["total"], 0);
         let Json(by_field) = object_page(&state, ListQuery { fields: r#"["needle"]"#.into(), ..query("", r#"["z_"]"#) }, &CatalogView::default()).unwrap();

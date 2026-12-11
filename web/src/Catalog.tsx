@@ -76,6 +76,7 @@ export function CatalogPage() {
   const [version, setVersion] = useState(0);
   const [syncing, setSyncing] = useState(false);
   const [showHidden, setShowHidden] = useState(false);
+  const [searchComments, setSearchComments] = useState(true);
   const [displayVersion, setDisplayVersion] = useState(0);
   useEffect(() => {
     let live = true;
@@ -154,6 +155,7 @@ export function CatalogPage() {
   const fieldPreset = preset?.filters.tab === 'columns';
   const search = new URLSearchParams();
   if (filters.q.trim()) search.set('q', filters.q.trim());
+  if (filters.q.trim() && !searchComments) search.set('no_comments', 'true');
   if (preset?.terms.length && !fieldPreset) search.set('terms', JSON.stringify(preset.terms));
   if (preset?.terms.length && fieldPreset) search.set('fields', JSON.stringify(preset.terms));
   // 更新表 and 读取示例 follow the scope, quick filter and hidden items, but not the object kind or the search box.
@@ -267,6 +269,7 @@ export function CatalogPage() {
           scroll.current?.scrollTo(0, 0);
           setShowHidden(event.target.checked);
         }} />{t('显示隐藏项')}</label>
+        <label className="check"><input type="checkbox" checked={searchComments} onChange={event => setSearchComments(event.target.checked)} />{t('搜索注释')}</label>
         <label className="check"><input type="checkbox" checked={current.expanded} onChange={event => changeFilter({ expanded: event.target.checked })} />{t('展开字段')}</label>
         <button type="button" disabled={!scope || syncing || sampleProgress !== undefined} onClick={refresh}>
           {syncing ? <><span className="busy-spinner" />{t('更新表…')}</> : t('更新表')}
@@ -278,7 +281,7 @@ export function CatalogPage() {
       <div className="toolbar-row catalog-search-row catalog-presets">
         <div className="catalog-search-actions">
           <div className="catalog-search-field">
-            <input ref={searchInput} className="search-input" type="search" value={q} onChange={event => setQ(event.target.value)} placeholder={t('搜索表名或字段名')} aria-label={t('搜索')} autoFocus />
+            <input ref={searchInput} className="search-input" type="search" value={q} onChange={event => setQ(event.target.value)} placeholder={t(searchComments ? '搜索表名、字段名或注释' : '搜索表名或字段名')} aria-label={t('搜索')} autoFocus />
             {q && <button type="button" className="catalog-search-clear icon-button" title={t('清除搜索')} aria-label={t('清除搜索')} onClick={() => {
               setQ('');
               update({ q: '' });
@@ -762,6 +765,7 @@ function CatalogObject({ row, showFields, expanded, openRules, openGroup, versio
   // Hidden fields are left out of the list and the copied structure unless 显示隐藏项 is on.
   const visible = (column: ColumnRow) => !column.is_deleted && (showHidden || !hiddenColumns.has(column.key));
   const columns = detail.data?.columns.filter(visible) || [];
+  const hasHiddenFields = [...hiddenColumns].some(key => key.startsWith(row.key + '.'));
   const count = row.props?.rows ?? row.props?.rows_estimate;
   const shortCount = typeof count === 'number' && count >= 999950 ? (count / 1000000).toFixed(1) + 'M'
     : typeof count === 'number' && count >= 1000 ? (count / 1000).toFixed(1) + 'K' : number(count);
@@ -790,6 +794,7 @@ function CatalogObject({ row, showFields, expanded, openRules, openGroup, versio
           <button className="catalog-disclosure" aria-expanded={expanded} aria-label={t(expanded ? '收起字段' : '展开字段') + ' · ' + row.name} onClick={onToggle}>{expanded ? '▾' : '▸'}</button>
           <div className="catalog-name-label">
             <button className="report-name" onClick={() => openObject(row.key)}>{marked(row.name, highlight)}</button>
+            {hasHiddenFields && <span className="catalog-hidden-fields" title={t('有隐藏字段')} aria-label={t('有隐藏字段')}><Icon name="view-off" /></span>}
             {isTemporary(row.name) && <span className="tag">{t('临时')}</span>}{row.is_deleted ? <span className="tag tag-danger">{t('已删除')}</span> : null}
           </div>
           <button type="button" className="catalog-row-action catalog-top icon-button" title={topLabel} aria-label={topLabel + ' · ' + row.name} onClick={onTop}>
